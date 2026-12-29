@@ -34,6 +34,9 @@ import java.util.concurrent.*;
 public final class VoxPhoneRelayServer {
     private static final Gson GSON = new Gson();
     private static final int MAX_VOICE_B64_CHARS = 12_288;
+    private static final int MAX_VOICE_NOTE_B64_CHARS = 132_000;
+    private static final int MAX_VOICE_NOTE_DURATION_MS = 15_000;
+    private static final long VOICE_NOTE_TTL_MS = 48L * 3600L * 1000L;
     private static final int MAX_WS_PAYLOAD_BYTES = 2 * 1024 * 1024;
 
     private static final class ClientSession {
@@ -113,6 +116,14 @@ public final class VoxPhoneRelayServer {
         return sessionsByUuid.size();
     }
 
+    public int purgeExpiredVoiceNotes(long cutoffTimestampMs) {
+        return persistence.purgeExpiredVoiceNotes(cutoffTimestampMs);
+    }
+
+    public boolean storeVoiceNoteForTest(String noteId, String payloadB64, int durationMs, long createdAtMs) {
+        return persistence.saveVoiceNote(noteId, payloadB64, durationMs, createdAtMs);
+    }
+
     public void start() {
         Thread serverThread = new Thread(this::runServer, "voxphone-relay-netty");
         serverThread.setDaemon(false);
@@ -155,6 +166,8 @@ public final class VoxPhoneRelayServer {
             startedLatch.countDown();
 
             keepAliveScheduler.scheduleAtFixedRate(this::sendKeepAlivePings, 15, 15, TimeUnit.SECONDS);
+            runVoiceNoteCleanup("startup");
+            keepAliveScheduler.scheduleAtFixedRate(() -> runVoiceNoteCleanup("periodic"), 30, 30, TimeUnit.MINUTES);
 
             System.out.println("====================================================");
             System.out.println("  VoxPhone Standalone Relay Server READY");
@@ -335,6 +348,19 @@ public final class VoxPhoneRelayServer {
                     return;
                 }
                 handleSendMessage(session, msg);
+            }
+            case "send_voice_note" -> {
+                if (!allowRate("vnote:" + session.uuid, 12, 60_000L)) {
+                    sendToast(session.channel, "ERROR", "Rate Limit", "Slow down — wait before sending another voice note.", session.uuid);
+                    return;
+                }
+                handleSendVoiceNote(session, msg);
+            }
+            case "fetch_voice_note" -> {
+                if (!allowRate("vfet:" + session.uuid, 30, 60_000L)) {
+                    return;
+                }
+                handleFetchVoiceNote(session, msg);
             }
             case "create_group" -> {
                 if (!allowRate("grp:" + session.uuid, 8, 60_000L)) {
@@ -774,6 +800,137 @@ public final class VoxPhoneRelayServer {
                 }
             }
         }
+    }
+
+    private void runVoiceNoteCleanup(String trigger) {
+        try {
+            long cutoff = System.currentTimeMillis() - VOICE_NOTE_TTL_MS;
+            int purged = persistence.purgeExpiredVoiceNotes(cutoff);
+            if (purged > 0 || "startup".equals(trigger)) {
+                System.out.println("[VoxPhone Relay] Voice note cleanup (" + trigger + "): purged " + purged + " expired note(s) (>48h)");
+            }
+        } catch (Exception ex) {
+            System.err.println("[VoxPhone Relay] Voice note cleanup failed: " + ex.getMessage());
+        }
+    }
+
+    private void handleSendVoiceNote(ClientSession session, JsonObject msg) {
+        String convId = str(msg, "conversationId").trim();
+        UUID targetUuid = parseUuidOrNull(str(msg, "targetUuid"));
+        int durationMs = msg.has("durationMs") ? msg.get("durationMs").getAsInt() : 0;
+        String audioB64 = str(msg, "audioB64").trim();
+
+        if (durationMs < 200 || durationMs > MAX_VOICE_NOTE_DURATION_MS) {
+            sendToast(session.channel, "ERROR", "Voice Note Rejected", "Voice notes must be 1–15 seconds long.", session.uuid);
+            return;
+        }
+        if (audioB64.isEmpty() || audioB64.length() > MAX_VOICE_NOTE_B64_CHARS) {
+            sendToast(session.channel, "ERROR", "Voice Note Too Large", "Voice note exceeds max 96 KB limit.", session.uuid);
+            return;
+        }
+
+        String noteId = "vn_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+        long now = System.currentTimeMillis();
+        if (!persistence.saveVoiceNote(noteId, audioB64, durationMs, now)) {
+            sendToast(session.channel, "ERROR", "Voice Note Failed", "Could not store voice note on Relay.", session.uuid);
+            return;
+        }
+
+        String cardText = "[VOICENOTE]|" + noteId + "|" + durationMs;
+        RelayPersistence.StoredConversation conv;
+        RelayPersistence.StoredMessage stored;
+        synchronized (persistence) {
+            RelayPersistence.RelayStateData data = persistence.data();
+            if (convId.isEmpty()) {
+                if (targetUuid == null || targetUuid.equals(session.uuid)) {
+                    return;
+                }
+                String aKey = session.uuid.toString();
+                String tKey = targetUuid.toString();
+                if (setFor(data.blocked, tKey).contains(aKey) || setFor(data.blocked, aKey).contains(tKey)) {
+                    sendToast(session.channel, "ERROR", "Message Blocked", "Cannot message this user.", targetUuid);
+                    return;
+                }
+                convId = dmConversationId(session.uuid, targetUuid);
+                conv = data.conversations.computeIfAbsent(convId, id -> {
+                    RelayPersistence.StoredConversation c = new RelayPersistence.StoredConversation();
+                    c.conversationId = id;
+                    c.group = false;
+                    c.title = "";
+                    c.memberUuids.add(aKey);
+                    c.memberUuids.add(tKey);
+                    return c;
+                });
+            } else {
+                conv = data.conversations.get(convId);
+                if (conv == null || !conv.memberUuids.contains(session.uuid.toString())) {
+                    return;
+                }
+            }
+
+            stored = new RelayPersistence.StoredMessage();
+            stored.messageId = UUID.randomUUID().toString();
+            stored.conversationId = conv.conversationId;
+            stored.senderUuid = session.uuid.toString();
+            stored.senderName = session.username;
+            stored.timestampMs = now;
+            stored.text = cardText;
+            stored.photoName = "";
+            stored.photoB64 = "";
+
+            conv.messages.add(stored);
+            while (conv.messages.size() > 80) {
+                conv.messages.remove(0);
+            }
+            conv.updatedAtMs = now;
+            persistence.save();
+        }
+
+        int secs = Math.max(1, (durationMs + 500) / 1000);
+        String durLabel = "0:" + (secs < 10 ? "0" : "") + secs;
+
+        for (String memberStr : conv.memberUuids) {
+            UUID memberId = parseUuidOrNull(memberStr);
+            if (memberId == null) continue;
+            ClientSession memberSess = sessionsByUuid.get(memberId);
+            if (memberSess != null) {
+                JsonObject pkt = new JsonObject();
+                pkt.addProperty("type", "chat_message");
+                pkt.addProperty("conversationId", conv.conversationId);
+                pkt.addProperty("title", resolveConversationTitleFor(conv, memberId));
+                pkt.addProperty("group", conv.group);
+                pkt.add("message", serializeMessage(stored));
+                pkt.addProperty("voiceNoteId", noteId);
+                pkt.addProperty("voiceAudioB64", audioB64);
+                safeSend(memberSess.channel, pkt);
+
+                if (!memberId.equals(session.uuid)) {
+                    sendToast(memberSess.channel, "MESSAGE", session.username, "Voice note (" + durLabel + ")", session.uuid);
+                }
+            }
+        }
+    }
+
+    private void handleFetchVoiceNote(ClientSession session, JsonObject msg) {
+        String noteId = str(msg, "noteId").trim();
+        long minCreatedAt = System.currentTimeMillis() - VOICE_NOTE_TTL_MS;
+        RelayPersistence.StoredVoiceNote note = persistence.loadVoiceNote(noteId, minCreatedAt);
+
+        JsonObject resp = new JsonObject();
+        resp.addProperty("type", "voice_note_data");
+        resp.addProperty("noteId", noteId);
+        if (note != null && note.payloadB64() != null && !note.payloadB64().isEmpty()) {
+            resp.addProperty("found", true);
+            resp.addProperty("durationMs", note.durationMs());
+            resp.addProperty("audioB64", note.payloadB64());
+            resp.addProperty("message", "OK");
+        } else {
+            resp.addProperty("found", false);
+            resp.addProperty("durationMs", 0);
+            resp.addProperty("audioB64", "");
+            resp.addProperty("message", "Voice note expired (deleted after 48h).");
+        }
+        safeSend(session.channel, resp);
     }
 
     private void handleCreateGroup(ClientSession session, JsonObject msg) {
