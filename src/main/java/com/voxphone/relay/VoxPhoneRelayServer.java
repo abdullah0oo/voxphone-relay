@@ -1,0 +1,1281 @@
+package com.voxphone.relay;
+
+import com.google.gson.Gson;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import io.netty.bootstrap.ServerBootstrap;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.*;
+import io.netty.channel.group.ChannelGroup;
+import io.netty.channel.group.DefaultChannelGroup;
+import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.socket.SocketChannel;
+import io.netty.channel.socket.nio.NioServerSocketChannel;
+import io.netty.handler.codec.http.*;
+import io.netty.handler.codec.http.websocketx.*;
+import io.netty.util.concurrent.GlobalEventExecutor;
+
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.*;
+
+/**
+ * Standalone Render.com + Playit.gg + Local VoxPhone Relay Server (Java 21 + Netty):
+ * - Binds to 0.0.0.0:${PORT:-8765}
+ * - On the SAME port: responds HTTP 200 OK ("OK") to GET / and GET /health (plus HEAD) for Render health checks,
+ *   while upgrading WebSocket connections cleanly (supporting ws:// and TLS-terminated wss:// behind Render!)
+ * - 15-second WebSocket Ping/Pong keep-alive preventing Render/Playit idle disconnects
+ * - Optional RELAY_PASSCODE / --passcode protection
+ * - Optional PostgreSQL persistence via DATABASE_URL (falls back cleanly to relay_state.json)
+ */
+public final class VoxPhoneRelayServer {
+    private static final Gson GSON = new Gson();
+    private static final int MAX_VOICE_B64_CHARS = 12_288;
+    private static final int MAX_WS_PAYLOAD_BYTES = 2 * 1024 * 1024;
+
+    private static final class ClientSession {
+        final Channel channel;
+        final UUID uuid;
+        volatile String username;
+        volatile String presence;
+
+        ClientSession(Channel channel, UUID uuid, String username, String presence) {
+            this.channel = channel;
+            this.uuid = uuid;
+            this.username = username;
+            this.presence = presence == null || presence.isBlank() ? "Main Menu" : presence;
+        }
+    }
+
+    private static final class CallSession {
+        final String callId;
+        final UUID caller;
+        final UUID callee;
+        final boolean videoRequested;
+        String state; // RINGING, ACTIVE_VOICE, FACETIME_REQUESTED, ACTIVE_FACETIME
+        long startedAtMs;
+        boolean callerMuted;
+        boolean calleeMuted;
+        boolean callerVideo = true;
+        boolean calleeVideo = true;
+        UUID faceTimeRequester;
+
+        CallSession(String callId, UUID caller, UUID callee, boolean videoRequested) {
+            this.callId = callId;
+            this.caller = caller;
+            this.callee = callee;
+            this.videoRequested = videoRequested;
+            this.state = "RINGING";
+        }
+
+        UUID peerOf(UUID self) {
+            return caller.equals(self) ? callee : caller;
+        }
+    }
+
+    private final RelayConfig config;
+    private final RelayPersistence persistence;
+    private final Map<UUID, ClientSession> sessionsByUuid = new ConcurrentHashMap<>();
+    private final Map<Channel, ClientSession> sessionsByChannel = new ConcurrentHashMap<>();
+    private final Map<UUID, CallSession> callsByPlayer = new ConcurrentHashMap<>();
+    private final Map<String, long[]> rateBuckets = new ConcurrentHashMap<>();
+    private final ChannelGroup activeWsChannels = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
+
+    private final ScheduledExecutorService keepAliveScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "voxphone-relay-ping");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private final CountDownLatch startedLatch = new CountDownLatch(1);
+    private EventLoopGroup bossGroup;
+    private EventLoopGroup workerGroup;
+    private Channel serverChannel;
+    private volatile int boundPort = -1;
+
+    public VoxPhoneRelayServer(RelayConfig config) {
+        this.config = config;
+        this.persistence = new RelayPersistence(config.dataDir(), config.databaseUrl());
+    }
+
+    public int getPort() {
+        return boundPort > 0 ? boundPort : config.port();
+    }
+
+    public boolean awaitStarted(long timeoutMs) throws InterruptedException {
+        return startedLatch.await(timeoutMs, TimeUnit.MILLISECONDS);
+    }
+
+    public int activeAuthenticatedCount() {
+        return sessionsByUuid.size();
+    }
+
+    public void start() {
+        Thread serverThread = new Thread(this::runServer, "voxphone-relay-netty");
+        serverThread.setDaemon(false);
+        serverThread.start();
+    }
+
+    private void runServer() {
+        bossGroup = new NioEventLoopGroup(1);
+        workerGroup = new NioEventLoopGroup();
+        try {
+            ServerBootstrap b = new ServerBootstrap();
+            b.group(bossGroup, workerGroup)
+                .channel(NioServerSocketChannel.class)
+                .option(ChannelOption.SO_REUSEADDR, true)
+                .childOption(ChannelOption.TCP_NODELAY, true)
+                .childOption(ChannelOption.SO_KEEPALIVE, true)
+                .childHandler(new ChannelInitializer<SocketChannel>() {
+                    @Override
+                    protected void initChannel(SocketChannel ch) {
+                        ChannelPipeline p = ch.pipeline();
+                        p.addLast(new HttpServerCodec());
+                        p.addLast(new HttpObjectAggregator(MAX_WS_PAYLOAD_BYTES));
+                        p.addLast(new HttpHealthCheckHandler());
+                        p.addLast(new WebSocketServerProtocolHandler(
+                            WebSocketServerProtocolConfig.newBuilder()
+                                .websocketPath("/")
+                                .checkStartsWith(true)
+                                .maxFramePayloadLength(MAX_WS_PAYLOAD_BYTES)
+                                .allowExtensions(true)
+                                .handleCloseFrames(true)
+                                .build()
+                        ));
+                        p.addLast(new RelayWebSocketHandler());
+                    }
+                });
+
+            ChannelFuture bindFuture = b.bind(new InetSocketAddress("0.0.0.0", config.port())).sync();
+            serverChannel = bindFuture.channel();
+            boundPort = ((InetSocketAddress) serverChannel.localAddress()).getPort();
+            startedLatch.countDown();
+
+            keepAliveScheduler.scheduleAtFixedRate(this::sendKeepAlivePings, 15, 15, TimeUnit.SECONDS);
+
+            System.out.println("====================================================");
+            System.out.println("  VoxPhone Standalone Relay Server READY");
+            System.out.println("  Bind Address   : 0.0.0.0:" + boundPort + " (HTTP Health + WebSocket)");
+            System.out.println("  Health Routes  : GET / and GET /health -> 200 OK");
+            System.out.println("  Passcode Gate  : " + (config.requiresPasscode() ? "ENABLED" : "OFF (public)"));
+            System.out.println("  Storage Mode   : " + persistence.storageDescription());
+            System.out.println("  Media Ceilings : FaceTime <= " + config.maxFrameKb() + " KB | Photos <= " + config.maxPhotoKb() + " KB");
+            System.out.println("  Keep-Alive     : 15s WebSocket Ping/Pong");
+            System.out.println("====================================================");
+
+            serverChannel.closeFuture().sync();
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        } catch (Exception ex) {
+            System.err.println("[VoxPhone Relay] Fatal server error: " + ex.getMessage());
+            ex.printStackTrace(System.err);
+        } finally {
+            keepAliveScheduler.shutdownNow();
+            if (bossGroup != null) bossGroup.shutdownGracefully();
+            if (workerGroup != null) workerGroup.shutdownGracefully();
+        }
+    }
+
+    /**
+     * Responds HTTP 200 OK ("OK") to Render.com health probes (GET/HEAD / and /health) on the same port,
+     * while passing WebSocket upgrade requests straight through to WebSocketServerProtocolHandler.
+     */
+    private static final class HttpHealthCheckHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
+        @Override
+        protected void channelRead0(ChannelHandlerContext ctx, FullHttpRequest req) {
+            String upgrade = req.headers().get(HttpHeaderNames.UPGRADE);
+            boolean isWsUpgrade = upgrade != null && upgrade.equalsIgnoreCase("websocket");
+            if (isWsUpgrade) {
+                ctx.fireChannelRead(req.retain());
+                return;
+            }
+
+            String rawUri = req.uri();
+            int q = rawUri.indexOf('?');
+            String path = q >= 0 ? rawUri.substring(0, q) : rawUri;
+
+            boolean isHealthPath = "/".equals(path) || "/health".equals(path);
+            boolean isGetOrHead = HttpMethod.GET.equals(req.method()) || HttpMethod.HEAD.equals(req.method());
+
+            if (isHealthPath && isGetOrHead) {
+                byte[] bodyBytes = HttpMethod.HEAD.equals(req.method())
+                    ? new byte[0]
+                    : "OK".getBytes(StandardCharsets.UTF_8);
+                DefaultFullHttpResponse resp = new DefaultFullHttpResponse(
+                    HttpVersion.HTTP_1_1,
+                    HttpResponseStatus.OK,
+                    Unpooled.wrappedBuffer(bodyBytes)
+                );
+                resp.headers().set(HttpHeaderNames.CONTENT_TYPE, "text/plain; charset=UTF-8");
+                resp.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, bodyBytes.length);
+                resp.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
+                ctx.writeAndFlush(resp).addListener(ChannelFutureListener.CLOSE);
+            } else {
+                byte[] bodyBytes = "Not Found".getBytes(StandardCharsets.UTF_8);
+                DefaultFullHttpResponse resp = new DefaultFullHttpResponse(
+                    HttpVersion.HTTP_1_1,
+                    HttpResponseStatus.NOT_FOUND,
+                    Unpooled.wrappedBuffer(bodyBytes)
+                );
+                resp.headers().set(HttpHeaderNames.CONTENT_TYPE, "text/plain; charset=UTF-8");
+                resp.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, bodyBytes.length);
+                resp.headers().set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
+                ctx.writeAndFlush(resp).addListener(ChannelFutureListener.CLOSE);
+            }
+        }
+    }
+
+    private final class RelayWebSocketHandler extends SimpleChannelInboundHandler<WebSocketFrame> {
+        @Override
+        public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
+            if (evt instanceof WebSocketServerProtocolHandler.HandshakeComplete) {
+                activeWsChannels.add(ctx.channel());
+                logConnectionCount("WebSocket connected from " + ctx.channel().remoteAddress());
+            }
+            super.userEventTriggered(ctx, evt);
+        }
+
+        @Override
+        protected void channelRead0(ChannelHandlerContext ctx, WebSocketFrame frame) {
+            if (frame instanceof TextWebSocketFrame textFrame) {
+                onTextMessage(ctx.channel(), textFrame.text());
+            } else if (frame instanceof PingWebSocketFrame ping) {
+                ctx.writeAndFlush(new PongWebSocketFrame(ping.content().retain()));
+            }
+            // PongWebSocketFrame is silently accepted as keep-alive confirmation
+        }
+
+        @Override
+        public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+            activeWsChannels.remove(ctx.channel());
+            handleDisconnect(ctx.channel());
+            super.channelInactive(ctx);
+        }
+
+        @Override
+        public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+            System.err.println("[VoxPhone Relay] Channel error: " + cause.getMessage());
+            ctx.close();
+        }
+    }
+
+    private void sendKeepAlivePings() {
+        for (Channel ch : activeWsChannels) {
+            try {
+                if (ch != null && ch.isActive()) {
+                    ch.writeAndFlush(new PingWebSocketFrame(Unpooled.wrappedBuffer("vp".getBytes(StandardCharsets.UTF_8))));
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void handleDisconnect(Channel ch) {
+        ClientSession session = sessionsByChannel.remove(ch);
+        if (session != null) {
+            sessionsByUuid.remove(session.uuid, session);
+            synchronized (persistence) {
+                RelayPersistence.AccountRecord acc = persistence.data().accounts.get(session.uuid.toString());
+                if (acc != null) {
+                    acc.lastSeenMs = System.currentTimeMillis();
+                }
+                persistence.save();
+            }
+            cleanupCallsOnDisconnect(session.uuid);
+            broadcastFriendUpdatesToFriendsOf(session.uuid);
+            logConnectionCount("Player disconnected: " + session.username);
+        }
+    }
+
+    private void onTextMessage(Channel ch, String raw) {
+        if (raw == null || raw.isBlank()) return;
+        JsonObject msg;
+        try {
+            JsonElement parsed = JsonParser.parseString(raw);
+            if (!parsed.isJsonObject()) return;
+            msg = parsed.getAsJsonObject();
+        } catch (Exception ex) {
+            return;
+        }
+
+        String type = str(msg, "type");
+        if ("auth".equals(type)) {
+            handleAuth(ch, msg);
+            return;
+        }
+        if ("ping".equals(type)) {
+            JsonObject pong = new JsonObject();
+            pong.addProperty("type", "pong");
+            pong.addProperty("ts", System.currentTimeMillis());
+            safeSend(ch, pong);
+            return;
+        }
+
+        ClientSession session = sessionsByChannel.get(ch);
+        if (session == null) {
+            sendError(ch, "auth_error", "Not authenticated with Relay Server.");
+            return;
+        }
+
+        switch (type) {
+            case "presence" -> handlePresence(session, msg);
+            case "friend_action" -> {
+                if (!allowRate("fr:" + session.uuid, 25, 60_000L)) {
+                    sendFriendAck(session, false, "Slow down — too many friend actions.");
+                    return;
+                }
+                handleFriendAction(session, msg);
+            }
+            case "send_message" -> {
+                if (!allowRate("msg:" + session.uuid, 45, 60_000L)) {
+                    sendToast(session.channel, "ERROR", "Rate Limit", "Slow down — sending too fast.", session.uuid);
+                    return;
+                }
+                handleSendMessage(session, msg);
+            }
+            case "create_group" -> {
+                if (!allowRate("grp:" + session.uuid, 8, 60_000L)) {
+                    sendToast(session.channel, "ERROR", "Rate Limit", "Please wait before creating another group.", session.uuid);
+                    return;
+                }
+                handleCreateGroup(session, msg);
+            }
+            case "call_action" -> handleCallAction(session, msg);
+            case "voice_audio" -> handleVoiceAudio(session, msg);
+            case "video_frame" -> handleVideoFrame(session, msg);
+            case "request_sync" -> sendFullSync(session);
+            default -> {
+            }
+        }
+    }
+
+    /** Lightweight sliding-window rate limiter protecting public Render/VPS relays from spam. */
+    private boolean allowRate(String key, int maxEvents, long windowMs) {
+        long now = System.currentTimeMillis();
+        long[] bucket = rateBuckets.computeIfAbsent(key, k -> new long[]{now, 0L});
+        synchronized (bucket) {
+            if (now - bucket[0] >= windowMs) {
+                bucket[0] = now;
+                bucket[1] = 1L;
+                return true;
+            }
+            if (bucket[1] < maxEvents) {
+                bucket[1]++;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private void handleAuth(Channel ch, JsonObject msg) {
+        String providedPass = str(msg, "passcode");
+        if (config.requiresPasscode() && !config.passcode().equals(providedPass)) {
+            sendError(ch, "auth_error", "Invalid Relay passcode. Check Settings -> Network.");
+            closeWithCode(ch, 4003, "Invalid passcode");
+            return;
+        }
+
+        String uuidStr = str(msg, "uuid");
+        String username = sanitizeUsername(str(msg, "username"));
+        String authToken = str(msg, "authToken").trim();
+        String presence = str(msg, "presence");
+
+        if (username.isEmpty() || authToken.length() < 8) {
+            sendError(ch, "auth_error", "Invalid identity payload.");
+            closeWithCode(ch, 4001, "Invalid identity");
+            return;
+        }
+
+        UUID uuid;
+        try {
+            uuid = UUID.fromString(uuidStr);
+        } catch (Exception ex) {
+            sendError(ch, "auth_error", "Invalid UUID.");
+            closeWithCode(ch, 4001, "Invalid UUID");
+            return;
+        }
+
+        synchronized (persistence) {
+            RelayPersistence.RelayStateData data = persistence.data();
+            String key = uuid.toString();
+            RelayPersistence.AccountRecord existing = data.accounts.get(key);
+            if (existing != null) {
+                if (existing.authToken != null && !existing.authToken.isBlank() && !existing.authToken.equals(authToken)) {
+                    sendError(ch, "auth_error", "Auth token mismatch for this account (anti-spoof protection).");
+                    closeWithCode(ch, 4003, "Token mismatch");
+                    return;
+                }
+                existing.username = username;
+                existing.lastSeenMs = System.currentTimeMillis();
+            } else {
+                boolean usernameClaimed = data.accounts.values().stream()
+                    .anyMatch(a -> a.username != null && a.username.equalsIgnoreCase(username) && !key.equals(a.uuid));
+                if (usernameClaimed) {
+                    sendError(ch, "auth_error", "Username '" + username + "' is already bound to another account on this Relay.");
+                    closeWithCode(ch, 4003, "Username claimed");
+                    return;
+                }
+                RelayPersistence.AccountRecord acc = new RelayPersistence.AccountRecord();
+                acc.uuid = key;
+                acc.username = username;
+                acc.authToken = authToken;
+                acc.lastSeenMs = System.currentTimeMillis();
+                data.accounts.put(key, acc);
+            }
+            persistence.save();
+        }
+
+        ClientSession previous = sessionsByUuid.get(uuid);
+        if (previous != null && previous.channel != ch) {
+            sessionsByChannel.remove(previous.channel);
+            closeWithCode(previous.channel, 4000, "Replaced by newer connection");
+        }
+
+        ClientSession session = new ClientSession(ch, uuid, username, presence);
+        sessionsByUuid.put(uuid, session);
+        sessionsByChannel.put(ch, session);
+
+        JsonObject ok = new JsonObject();
+        ok.addProperty("type", "auth_ok");
+        ok.addProperty("uuid", uuid.toString());
+        ok.addProperty("username", username);
+        ok.addProperty("onlineUsers", sessionsByUuid.size());
+        JsonObject limitsObj = new JsonObject();
+        limitsObj.addProperty("maxFrameKb", config.maxFrameKb());
+        limitsObj.addProperty("maxPhotoKb", config.maxPhotoKb());
+        ok.add("limits", limitsObj);
+        safeSend(ch, ok);
+
+        sendFullSync(session);
+        broadcastFriendUpdatesToFriendsOf(uuid);
+        logConnectionCount("Authenticated: " + username + " (" + session.presence + ")");
+    }
+
+    private void handlePresence(ClientSession session, JsonObject msg) {
+        String status = str(msg, "status");
+        if (status.isEmpty()) status = "Main Menu";
+        if (status.length() > 32) status = status.substring(0, 32);
+        if (!status.equals(session.presence)) {
+            session.presence = status;
+            broadcastFriendUpdatesToFriendsOf(session.uuid);
+        }
+    }
+
+    private void handleFriendAction(ClientSession session, JsonObject msg) {
+        String action = str(msg, "action").toUpperCase(Locale.ROOT);
+        String targetUsername = str(msg, "targetUsername").trim();
+        UUID targetUuid = parseUuidOrNull(str(msg, "targetUuid"));
+        UUID actor = session.uuid;
+
+        switch (action) {
+            case "SEND_BY_USERNAME" -> {
+                if (targetUsername.isEmpty()) {
+                    sendFriendAck(session, false, "Enter a Minecraft username first.");
+                    return;
+                }
+                RelayPersistence.AccountRecord targetAcc;
+                synchronized (persistence) {
+                    targetAcc = findAccountByUsernameIgnoreCase(targetUsername);
+                }
+                if (targetAcc == null) {
+                    sendFriendAck(session, false, "User '" + targetUsername + "' has not registered with this Relay yet.");
+                    return;
+                }
+                UUID targetId = UUID.fromString(targetAcc.uuid);
+                if (targetId.equals(actor)) {
+                    sendFriendAck(session, false, "You cannot add yourself as a friend.");
+                    return;
+                }
+
+                String ackMsg;
+                boolean ok;
+                synchronized (persistence) {
+                    RelayPersistence.RelayStateData data = persistence.data();
+                    String aKey = actor.toString();
+                    String tKey = targetId.toString();
+
+                    if (setFor(data.blocked, tKey).contains(aKey)) {
+                        ok = false;
+                        ackMsg = "Cannot send friend request to " + targetAcc.username + ".";
+                    } else if (setFor(data.blocked, aKey).contains(tKey)) {
+                        ok = false;
+                        ackMsg = "Unblock " + targetAcc.username + " first.";
+                    } else if (setFor(data.friends, aKey).contains(tKey)) {
+                        ok = false;
+                        ackMsg = "Already friends with " + targetAcc.username + ".";
+                    } else if (mapFor(data.incomingRequests, tKey).containsKey(aKey)) {
+                        ok = false;
+                        ackMsg = "Request already sent to " + targetAcc.username + ".";
+                    } else if (mapFor(data.incomingRequests, aKey).remove(tKey) != null) {
+                        setFor(data.friends, aKey).add(tKey);
+                        setFor(data.friends, tKey).add(aKey);
+                        persistence.save();
+                        ok = true;
+                        ackMsg = "You and " + targetAcc.username + " are now friends!";
+                        notifyToast(targetId, "FRIEND_ACCEPTED", "Friend Added", session.username + " accepted your request!", actor);
+                    } else {
+                        mapFor(data.incomingRequests, tKey).put(aKey, System.currentTimeMillis());
+                        persistence.save();
+                        ok = true;
+                        ackMsg = "Friend request sent to " + targetAcc.username + "!";
+                        notifyToast(targetId, "FRIEND_REQUEST", "Friend Request", session.username + " wants to be friends", actor);
+                    }
+                }
+                sendFriendAck(session, ok, ackMsg);
+                if (ok) {
+                    sendFriendsSync(session);
+                    ClientSession targetSess = sessionsByUuid.get(targetId);
+                    if (targetSess != null) {
+                        sendFriendsSync(targetSess);
+                    }
+                }
+            }
+            case "ACCEPT" -> {
+                if (targetUuid == null) {
+                    sendFriendAck(session, false, "Invalid request target.");
+                    return;
+                }
+                String otherName;
+                boolean accepted;
+                synchronized (persistence) {
+                    RelayPersistence.RelayStateData data = persistence.data();
+                    String aKey = actor.toString();
+                    String tKey = targetUuid.toString();
+                    otherName = usernameFor(tKey);
+                    accepted = mapFor(data.incomingRequests, aKey).remove(tKey) != null;
+                    if (accepted) {
+                        mapFor(data.incomingRequests, tKey).remove(aKey);
+                        setFor(data.friends, aKey).add(tKey);
+                        setFor(data.friends, tKey).add(aKey);
+                        persistence.save();
+                    }
+                }
+                sendFriendAck(session, accepted, accepted ? "Accepted " + otherName + "'s friend request!" : "Request no longer pending.");
+                if (accepted) {
+                    sendFriendsSync(session);
+                    ClientSession other = sessionsByUuid.get(targetUuid);
+                    if (other != null) {
+                        sendFriendsSync(other);
+                        notifyToast(targetUuid, "FRIEND_ACCEPTED", "Friend Accepted", session.username + " accepted your request!", actor);
+                    }
+                }
+            }
+            case "DECLINE" -> {
+                if (targetUuid == null) return;
+                synchronized (persistence) {
+                    mapFor(persistence.data().incomingRequests, actor.toString()).remove(targetUuid.toString());
+                    persistence.save();
+                }
+                sendFriendAck(session, true, "Declined friend request.");
+                sendFriendsSync(session);
+                ClientSession other = sessionsByUuid.get(targetUuid);
+                if (other != null) sendFriendsSync(other);
+            }
+            case "CANCEL_SENT" -> {
+                if (targetUuid == null) return;
+                synchronized (persistence) {
+                    mapFor(persistence.data().incomingRequests, targetUuid.toString()).remove(actor.toString());
+                    persistence.save();
+                }
+                sendFriendAck(session, true, "Cancelled sent request.");
+                sendFriendsSync(session);
+                ClientSession other = sessionsByUuid.get(targetUuid);
+                if (other != null) sendFriendsSync(other);
+            }
+            case "REMOVE_FRIEND" -> {
+                if (targetUuid == null) return;
+                synchronized (persistence) {
+                    setFor(persistence.data().friends, actor.toString()).remove(targetUuid.toString());
+                    setFor(persistence.data().friends, targetUuid.toString()).remove(actor.toString());
+                    persistence.save();
+                }
+                sendFriendAck(session, true, "Removed friend.");
+                sendFriendsSync(session);
+                ClientSession other = sessionsByUuid.get(targetUuid);
+                if (other != null) sendFriendsSync(other);
+            }
+            case "BLOCK" -> {
+                if (targetUuid == null) return;
+                synchronized (persistence) {
+                    String aKey = actor.toString();
+                    String tKey = targetUuid.toString();
+                    setFor(persistence.data().friends, aKey).remove(tKey);
+                    setFor(persistence.data().friends, tKey).remove(aKey);
+                    mapFor(persistence.data().incomingRequests, aKey).remove(tKey);
+                    mapFor(persistence.data().incomingRequests, tKey).remove(aKey);
+                    setFor(persistence.data().blocked, aKey).add(tKey);
+                    persistence.save();
+                }
+                sendFriendAck(session, true, "User blocked.");
+                sendFriendsSync(session);
+                ClientSession other = sessionsByUuid.get(targetUuid);
+                if (other != null) sendFriendsSync(other);
+            }
+            case "UNBLOCK" -> {
+                if (targetUuid == null) return;
+                synchronized (persistence) {
+                    setFor(persistence.data().blocked, actor.toString()).remove(targetUuid.toString());
+                    persistence.save();
+                }
+                sendFriendAck(session, true, "User unblocked.");
+                sendFriendsSync(session);
+            }
+            default -> sendFriendAck(session, false, "Unknown friend action.");
+        }
+    }
+
+    private void handleSendMessage(ClientSession session, JsonObject msg) {
+        String convId = str(msg, "conversationId").trim();
+        UUID targetUuid = parseUuidOrNull(str(msg, "targetUuid"));
+        String text = str(msg, "text").trim();
+        String photoName = str(msg, "photoName").trim();
+        String photoB64 = str(msg, "photoB64").trim();
+
+        if (text.length() > 350) text = text.substring(0, 350);
+        if (photoB64.length() > config.maxPhotoBase64Chars()) {
+            sendToast(session.channel, "ERROR", "Photo Too Large", "Max relay photo limit is " + config.maxPhotoKb() + " KB.", session.uuid);
+            return;
+        }
+        if (text.isEmpty() && photoB64.isEmpty()) {
+            return;
+        }
+
+        RelayPersistence.StoredConversation conv;
+        RelayPersistence.StoredMessage stored;
+        synchronized (persistence) {
+            RelayPersistence.RelayStateData data = persistence.data();
+            if (convId.isEmpty()) {
+                if (targetUuid == null || targetUuid.equals(session.uuid)) {
+                    return;
+                }
+                String aKey = session.uuid.toString();
+                String tKey = targetUuid.toString();
+                if (setFor(data.blocked, tKey).contains(aKey) || setFor(data.blocked, aKey).contains(tKey)) {
+                    sendToast(session.channel, "ERROR", "Message Blocked", "Cannot message this user.", targetUuid);
+                    return;
+                }
+                convId = dmConversationId(session.uuid, targetUuid);
+                conv = data.conversations.computeIfAbsent(convId, id -> {
+                    RelayPersistence.StoredConversation c = new RelayPersistence.StoredConversation();
+                    c.conversationId = id;
+                    c.group = false;
+                    c.title = "";
+                    c.memberUuids.add(aKey);
+                    c.memberUuids.add(tKey);
+                    return c;
+                });
+            } else {
+                conv = data.conversations.get(convId);
+                if (conv == null || !conv.memberUuids.contains(session.uuid.toString())) {
+                    return;
+                }
+            }
+
+            stored = new RelayPersistence.StoredMessage();
+            stored.messageId = UUID.randomUUID().toString();
+            stored.conversationId = conv.conversationId;
+            stored.senderUuid = session.uuid.toString();
+            stored.senderName = session.username;
+            stored.timestampMs = System.currentTimeMillis();
+            stored.text = text;
+            stored.photoName = photoName;
+            stored.photoB64 = photoB64;
+
+            conv.messages.add(stored);
+            while (conv.messages.size() > 80) {
+                conv.messages.remove(0);
+            }
+            conv.updatedAtMs = stored.timestampMs;
+            persistence.save();
+        }
+
+        for (String memberStr : conv.memberUuids) {
+            UUID memberId = parseUuidOrNull(memberStr);
+            if (memberId == null) continue;
+            ClientSession memberSess = sessionsByUuid.get(memberId);
+            if (memberSess != null) {
+                JsonObject pkt = new JsonObject();
+                pkt.addProperty("type", "chat_message");
+                pkt.addProperty("conversationId", conv.conversationId);
+                pkt.addProperty("title", resolveConversationTitleFor(conv, memberId));
+                pkt.addProperty("group", conv.group);
+                pkt.add("message", serializeMessage(stored));
+                safeSend(memberSess.channel, pkt);
+
+                if (!memberId.equals(session.uuid)) {
+                    String preview = text.isEmpty() ? "[Photo]" : text;
+                    sendToast(memberSess.channel, "MESSAGE", session.username, preview, session.uuid);
+                }
+            }
+        }
+    }
+
+    private void handleCreateGroup(ClientSession session, JsonObject msg) {
+        String name = str(msg, "groupName").trim();
+        if (name.isEmpty()) name = session.username + "'s Group";
+        if (name.length() > 32) name = name.substring(0, 32);
+
+        Set<String> members = new LinkedHashSet<>();
+        members.add(session.uuid.toString());
+        if (msg.has("memberUuids") && msg.get("memberUuids").isJsonArray()) {
+            for (JsonElement el : msg.getAsJsonArray("memberUuids")) {
+                UUID u = parseUuidOrNull(el.getAsString());
+                if (u != null) members.add(u.toString());
+            }
+        }
+        if (members.size() < 2) {
+            sendToast(session.channel, "ERROR", "Group Chat", "Select at least 1 friend.", session.uuid);
+            return;
+        }
+
+        RelayPersistence.StoredConversation conv = new RelayPersistence.StoredConversation();
+        conv.conversationId = "grp:" + UUID.randomUUID().toString().substring(0, 12);
+        conv.title = name;
+        conv.group = true;
+        conv.memberUuids = new ArrayList<>(members);
+        conv.updatedAtMs = System.currentTimeMillis();
+
+        synchronized (persistence) {
+            persistence.data().conversations.put(conv.conversationId, conv);
+            persistence.save();
+        }
+
+        for (String mStr : conv.memberUuids) {
+            UUID mId = parseUuidOrNull(mStr);
+            if (mId != null) {
+                ClientSession ms = sessionsByUuid.get(mId);
+                if (ms != null) {
+                    sendConversationsSync(ms);
+                    if (!mId.equals(session.uuid)) {
+                        sendToast(ms.channel, "MESSAGE", "New Group: " + name, session.username + " added you", session.uuid);
+                    }
+                }
+            }
+        }
+    }
+
+    private void handleCallAction(ClientSession session, JsonObject msg) {
+        String action = str(msg, "action").toUpperCase(Locale.ROOT);
+        UUID targetUuid = parseUuidOrNull(str(msg, "targetUuid"));
+        boolean flag = msg.has("flag") && msg.get("flag").getAsBoolean();
+        UUID actor = session.uuid;
+
+        switch (action) {
+            case "DIAL_VOICE", "DIAL_FACETIME" -> {
+                boolean wantVideo = "DIAL_FACETIME".equals(action) || flag;
+                if (targetUuid == null || targetUuid.equals(actor)) return;
+                ClientSession callee = sessionsByUuid.get(targetUuid);
+                if (callee == null) {
+                    sendToast(session.channel, "ERROR", "Call Failed", "Friend is currently offline.", targetUuid);
+                    return;
+                }
+                if (callsByPlayer.containsKey(actor) || callsByPlayer.containsKey(targetUuid)) {
+                    sendToast(session.channel, "ERROR", "Line Busy", callee.username + " is in another call.", targetUuid);
+                    return;
+                }
+                CallSession call = new CallSession(UUID.randomUUID().toString().substring(0, 10), actor, targetUuid, wantVideo);
+                callsByPlayer.put(actor, call);
+                callsByPlayer.put(targetUuid, call);
+                pushCallStateBoth(call);
+                sendToast(callee.channel, "CALL", wantVideo ? "Incoming FaceTime" : "Incoming Call", session.username + " is calling...", actor);
+            }
+            case "ACCEPT" -> {
+                CallSession call = callsByPlayer.get(actor);
+                if (call == null || !call.callee.equals(actor) || !"RINGING".equals(call.state)) return;
+                call.state = call.videoRequested ? "ACTIVE_FACETIME" : "ACTIVE_VOICE";
+                call.startedAtMs = System.currentTimeMillis();
+                pushCallStateBoth(call);
+            }
+            case "DECLINE" -> {
+                CallSession call = callsByPlayer.get(actor);
+                if (call == null) return;
+                endCall(call, true);
+            }
+            case "REQUEST_FACETIME" -> {
+                CallSession call = callsByPlayer.get(actor);
+                if (call == null || !"ACTIVE_VOICE".equals(call.state)) return;
+                call.state = "FACETIME_REQUESTED";
+                call.faceTimeRequester = actor;
+                pushCallStateBoth(call);
+                ClientSession peer = sessionsByUuid.get(call.peerOf(actor));
+                if (peer != null) {
+                    sendToast(peer.channel, "CALL", "FaceTime Request", session.username + " wants to enable video", actor);
+                }
+            }
+            case "ACCEPT_FACETIME" -> {
+                CallSession call = callsByPlayer.get(actor);
+                if (call == null || !"FACETIME_REQUESTED".equals(call.state)) return;
+                call.state = "ACTIVE_FACETIME";
+                call.callerVideo = true;
+                call.calleeVideo = true;
+                pushCallStateBoth(call);
+            }
+            case "DECLINE_FACETIME" -> {
+                CallSession call = callsByPlayer.get(actor);
+                if (call == null || !"FACETIME_REQUESTED".equals(call.state)) return;
+                call.state = "ACTIVE_VOICE";
+                call.faceTimeRequester = null;
+                pushCallStateBoth(call);
+            }
+            case "SET_MUTE" -> {
+                CallSession call = callsByPlayer.get(actor);
+                if (call == null) return;
+                if (call.caller.equals(actor)) call.callerMuted = flag;
+                else call.calleeMuted = flag;
+                pushCallStateBoth(call);
+            }
+            case "SET_VIDEO_ENABLED" -> {
+                CallSession call = callsByPlayer.get(actor);
+                if (call == null) return;
+                if (call.caller.equals(actor)) call.callerVideo = flag;
+                else call.calleeVideo = flag;
+                pushCallStateBoth(call);
+            }
+            case "HANGUP" -> {
+                CallSession call = callsByPlayer.get(actor);
+                if (call == null) return;
+                endCall(call, "RINGING".equals(call.state));
+            }
+            default -> {
+            }
+        }
+    }
+
+    private void handleVoiceAudio(ClientSession session, JsonObject msg) {
+        CallSession call = callsByPlayer.get(session.uuid);
+        if (call == null) return;
+        if (!"ACTIVE_VOICE".equals(call.state) && !"ACTIVE_FACETIME".equals(call.state) && !"FACETIME_REQUESTED".equals(call.state)) {
+            return;
+        }
+        String callId = str(msg, "callId");
+        if (!call.callId.equals(callId)) return;
+        String dataB64 = str(msg, "dataB64");
+        if (dataB64.isEmpty() || dataB64.length() > MAX_VOICE_B64_CHARS) return;
+
+        ClientSession peer = sessionsByUuid.get(call.peerOf(session.uuid));
+        if (peer == null) return;
+
+        JsonObject relay = new JsonObject();
+        relay.addProperty("type", "voice_audio");
+        relay.addProperty("callId", call.callId);
+        relay.addProperty("senderUuid", session.uuid.toString());
+        relay.addProperty("seq", msg.has("seq") ? msg.get("seq").getAsInt() : 0);
+        relay.addProperty("codec", str(msg, "codec").isEmpty() ? "ima_adpcm" : str(msg, "codec"));
+        relay.addProperty("dataB64", dataB64);
+        safeSend(peer.channel, relay);
+    }
+
+    private void handleVideoFrame(ClientSession session, JsonObject msg) {
+        CallSession call = callsByPlayer.get(session.uuid);
+        if (call == null || !"ACTIVE_FACETIME".equals(call.state)) {
+            return;
+        }
+        String callId = str(msg, "callId");
+        if (!call.callId.equals(callId)) return;
+        String dataB64 = str(msg, "dataB64");
+        if (dataB64.isEmpty() || dataB64.length() > config.maxFrameBase64Chars()) return;
+
+        ClientSession peer = sessionsByUuid.get(call.peerOf(session.uuid));
+        if (peer == null) return;
+
+        JsonObject relay = new JsonObject();
+        relay.addProperty("type", "video_frame");
+        relay.addProperty("callId", call.callId);
+        relay.addProperty("senderUuid", session.uuid.toString());
+        relay.addProperty("seq", msg.has("seq") ? msg.get("seq").getAsInt() : 0);
+        relay.addProperty("dataB64", dataB64);
+        safeSend(peer.channel, relay);
+    }
+
+    private void cleanupCallsOnDisconnect(UUID playerUuid) {
+        CallSession call = callsByPlayer.get(playerUuid);
+        if (call != null) {
+            endCall(call, "RINGING".equals(call.state));
+        }
+    }
+
+    private void endCall(CallSession call, boolean missed) {
+        callsByPlayer.remove(call.caller, call);
+        callsByPlayer.remove(call.callee, call);
+
+        int durSec = call.startedAtMs > 0 ? (int) Math.max(0L, (System.currentTimeMillis() - call.startedAtMs) / 1000L) : 0;
+        synchronized (persistence) {
+            recordCallHistory(call.caller, call.callee, call.videoRequested, true, missed, durSec);
+            recordCallHistory(call.callee, call.caller, call.videoRequested, false, missed, durSec);
+            persistence.save();
+        }
+
+        ClientSession c1 = sessionsByUuid.get(call.caller);
+        if (c1 != null) sendCallState(c1, null);
+        ClientSession c2 = sessionsByUuid.get(call.callee);
+        if (c2 != null) sendCallState(c2, null);
+    }
+
+    private void recordCallHistory(UUID owner, UUID peer, boolean video, boolean outgoing, boolean missed, int durSec) {
+        List<RelayPersistence.StoredCallRecord> list = persistence.data().callRecents
+            .computeIfAbsent(owner.toString(), k -> new ArrayList<>());
+        RelayPersistence.StoredCallRecord rec = new RelayPersistence.StoredCallRecord();
+        rec.peerUuid = peer.toString();
+        rec.peerName = usernameFor(peer.toString());
+        rec.videoCall = video;
+        rec.outgoing = outgoing;
+        rec.missed = missed;
+        rec.startedAtMs = System.currentTimeMillis();
+        rec.durationSeconds = durSec;
+        list.add(0, rec);
+        while (list.size() > 25) {
+            list.remove(list.size() - 1);
+        }
+    }
+
+    private void pushCallStateBoth(CallSession call) {
+        ClientSession c1 = sessionsByUuid.get(call.caller);
+        if (c1 != null) sendCallState(c1, call);
+        ClientSession c2 = sessionsByUuid.get(call.callee);
+        if (c2 != null) sendCallState(c2, call);
+    }
+
+    private void sendCallState(ClientSession session, CallSession call) {
+        JsonObject pkt = new JsonObject();
+        pkt.addProperty("type", "call_state");
+
+        JsonObject active = new JsonObject();
+        if (call == null) {
+            active.addProperty("callId", "");
+            active.addProperty("state", "IDLE");
+            active.addProperty("peerUuid", new UUID(0L, 0L).toString());
+            active.addProperty("peerName", "");
+            active.addProperty("videoRequested", false);
+            active.addProperty("startedAtMs", 0L);
+            active.addProperty("localMuted", false);
+            active.addProperty("peerMuted", false);
+            active.addProperty("peerVideoEnabled", false);
+        } else {
+            boolean isCaller = call.caller.equals(session.uuid);
+            UUID peerId = call.peerOf(session.uuid);
+            String mappedState;
+            if ("RINGING".equals(call.state)) {
+                mappedState = isCaller ? "RINGING_OUTGOING" : "RINGING_INCOMING";
+            } else if ("FACETIME_REQUESTED".equals(call.state)) {
+                mappedState = session.uuid.equals(call.faceTimeRequester)
+                    ? "FACETIME_REQUESTED_OUTGOING"
+                    : "FACETIME_REQUESTED_INCOMING";
+            } else {
+                mappedState = call.state;
+            }
+            active.addProperty("callId", call.callId);
+            active.addProperty("state", mappedState);
+            active.addProperty("peerUuid", peerId.toString());
+            active.addProperty("peerName", usernameFor(peerId.toString()));
+            active.addProperty("videoRequested", call.videoRequested);
+            active.addProperty("startedAtMs", call.startedAtMs);
+            active.addProperty("localMuted", isCaller ? call.callerMuted : call.calleeMuted);
+            active.addProperty("peerMuted", isCaller ? call.calleeMuted : call.callerMuted);
+            active.addProperty("peerVideoEnabled", isCaller ? call.calleeVideo : call.callerVideo);
+        }
+        pkt.add("active", active);
+
+        JsonArray recents = new JsonArray();
+        synchronized (persistence) {
+            List<RelayPersistence.StoredCallRecord> list = persistence.data().callRecents.get(session.uuid.toString());
+            if (list != null) {
+                for (RelayPersistence.StoredCallRecord r : list) {
+                    JsonObject ro = new JsonObject();
+                    ro.addProperty("peerUuid", r.peerUuid);
+                    ro.addProperty("peerName", r.peerName);
+                    ro.addProperty("videoCall", r.videoCall);
+                    ro.addProperty("outgoing", r.outgoing);
+                    ro.addProperty("missed", r.missed);
+                    ro.addProperty("startedAtMs", r.startedAtMs);
+                    ro.addProperty("durationSeconds", r.durationSeconds);
+                    recents.add(ro);
+                }
+            }
+        }
+        pkt.add("recents", recents);
+        safeSend(session.channel, pkt);
+    }
+
+    private void sendFullSync(ClientSession session) {
+        sendFriendsSync(session);
+        sendConversationsSync(session);
+        sendCallState(session, callsByPlayer.get(session.uuid));
+    }
+
+    private void sendFriendsSync(ClientSession session) {
+        JsonObject pkt = new JsonObject();
+        pkt.addProperty("type", "friends_sync");
+        JsonArray friendsArr = new JsonArray();
+        JsonArray incomingArr = new JsonArray();
+        JsonArray sentArr = new JsonArray();
+        JsonArray blockedArr = new JsonArray();
+
+        String selfKey = session.uuid.toString();
+        synchronized (persistence) {
+            RelayPersistence.RelayStateData data = persistence.data();
+            for (String fKey : setFor(data.friends, selfKey)) {
+                UUID fUuid = parseUuidOrNull(fKey);
+                if (fUuid == null) continue;
+                ClientSession onlineSess = sessionsByUuid.get(fUuid);
+                RelayPersistence.AccountRecord acc = data.accounts.get(fKey);
+                JsonObject fo = new JsonObject();
+                fo.addProperty("uuid", fKey);
+                fo.addProperty("username", onlineSess != null ? onlineSess.username : (acc != null ? acc.username : "Unknown"));
+                fo.addProperty("online", onlineSess != null);
+                fo.addProperty("presence", onlineSess != null ? onlineSess.presence : "Offline");
+                fo.addProperty("lastSeenMs", acc != null ? acc.lastSeenMs : 0L);
+                friendsArr.add(fo);
+            }
+
+            for (Map.Entry<String, Long> e : mapFor(data.incomingRequests, selfKey).entrySet()) {
+                JsonObject ro = new JsonObject();
+                ro.addProperty("fromUuid", e.getKey());
+                ro.addProperty("fromUsername", usernameFor(e.getKey()));
+                ro.addProperty("toUuid", selfKey);
+                ro.addProperty("toUsername", session.username);
+                ro.addProperty("createdAtMs", e.getValue());
+                incomingArr.add(ro);
+            }
+
+            for (Map.Entry<String, Map<String, Long>> entry : data.incomingRequests.entrySet()) {
+                Long ts = entry.getValue().get(selfKey);
+                if (ts != null) {
+                    JsonObject ro = new JsonObject();
+                    ro.addProperty("fromUuid", selfKey);
+                    ro.addProperty("fromUsername", session.username);
+                    ro.addProperty("toUuid", entry.getKey());
+                    ro.addProperty("toUsername", usernameFor(entry.getKey()));
+                    ro.addProperty("createdAtMs", ts);
+                    sentArr.add(ro);
+                }
+            }
+
+            for (String bKey : setFor(data.blocked, selfKey)) {
+                JsonObject bo = new JsonObject();
+                bo.addProperty("uuid", bKey);
+                bo.addProperty("username", usernameFor(bKey));
+                bo.addProperty("online", false);
+                bo.addProperty("presence", "Blocked");
+                bo.addProperty("lastSeenMs", 0L);
+                blockedArr.add(bo);
+            }
+        }
+
+        pkt.add("friends", friendsArr);
+        pkt.add("incoming", incomingArr);
+        pkt.add("sent", sentArr);
+        pkt.add("blocked", blockedArr);
+        safeSend(session.channel, pkt);
+    }
+
+    private void sendConversationsSync(ClientSession session) {
+        JsonObject pkt = new JsonObject();
+        pkt.addProperty("type", "conversations_sync");
+        JsonArray arr = new JsonArray();
+        String selfKey = session.uuid.toString();
+
+        synchronized (persistence) {
+            List<RelayPersistence.StoredConversation> mine = new ArrayList<>();
+            for (RelayPersistence.StoredConversation c : persistence.data().conversations.values()) {
+                if (c.memberUuids.contains(selfKey)) {
+                    mine.add(c);
+                }
+            }
+            mine.sort((a, b) -> Long.compare(b.updatedAtMs, a.updatedAtMs));
+            for (RelayPersistence.StoredConversation c : mine) {
+                JsonObject co = new JsonObject();
+                co.addProperty("conversationId", c.conversationId);
+                co.addProperty("title", resolveConversationTitleFor(c, session.uuid));
+                co.addProperty("group", c.group);
+                co.addProperty("updatedAtMs", c.updatedAtMs);
+
+                JsonArray mu = new JsonArray();
+                JsonArray mn = new JsonArray();
+                for (String m : c.memberUuids) {
+                    mu.add(m);
+                    mn.add(usernameFor(m));
+                }
+                co.add("memberUuids", mu);
+                co.add("memberNames", mn);
+
+                JsonArray msgs = new JsonArray();
+                for (RelayPersistence.StoredMessage m : c.messages) {
+                    msgs.add(serializeMessage(m));
+                }
+                co.add("messages", msgs);
+                arr.add(co);
+            }
+        }
+        pkt.add("conversations", arr);
+        safeSend(session.channel, pkt);
+    }
+
+    private JsonObject serializeMessage(RelayPersistence.StoredMessage m) {
+        JsonObject o = new JsonObject();
+        o.addProperty("messageId", m.messageId);
+        o.addProperty("conversationId", m.conversationId);
+        o.addProperty("senderUuid", m.senderUuid);
+        o.addProperty("senderName", m.senderName);
+        o.addProperty("timestampMs", m.timestampMs);
+        o.addProperty("text", m.text == null ? "" : m.text);
+        o.addProperty("photoName", m.photoName == null ? "" : m.photoName);
+        o.addProperty("photoB64", m.photoB64 == null ? "" : m.photoB64);
+        return o;
+    }
+
+    private void broadcastFriendUpdatesToFriendsOf(UUID playerUuid) {
+        Set<String> friendIds;
+        synchronized (persistence) {
+            friendIds = new HashSet<>(setFor(persistence.data().friends, playerUuid.toString()));
+        }
+        for (String fKey : friendIds) {
+            UUID fUuid = parseUuidOrNull(fKey);
+            if (fUuid != null) {
+                ClientSession fs = sessionsByUuid.get(fUuid);
+                if (fs != null) {
+                    sendFriendsSync(fs);
+                }
+            }
+        }
+    }
+
+    private void sendFriendAck(ClientSession session, boolean ok, String message) {
+        JsonObject pkt = new JsonObject();
+        pkt.addProperty("type", "friend_ack");
+        pkt.addProperty("ok", ok);
+        pkt.addProperty("message", message);
+        safeSend(session.channel, pkt);
+    }
+
+    private void notifyToast(UUID recipient, String category, String title, String body, UUID actorUuid) {
+        ClientSession s = sessionsByUuid.get(recipient);
+        if (s != null) {
+            sendToast(s.channel, category, title, body, actorUuid);
+        }
+    }
+
+    private void sendToast(Channel ch, String category, String title, String body, UUID actorUuid) {
+        JsonObject pkt = new JsonObject();
+        pkt.addProperty("type", "toast");
+        pkt.addProperty("category", category);
+        pkt.addProperty("title", title);
+        pkt.addProperty("body", body);
+        pkt.addProperty("actorUuid", actorUuid != null ? actorUuid.toString() : new UUID(0L, 0L).toString());
+        safeSend(ch, pkt);
+    }
+
+    private void sendError(Channel ch, String type, String message) {
+        JsonObject pkt = new JsonObject();
+        pkt.addProperty("type", type);
+        pkt.addProperty("message", message);
+        safeSend(ch, pkt);
+    }
+
+    private void safeSend(Channel ch, JsonObject obj) {
+        try {
+            if (ch != null && ch.isActive()) {
+                ch.writeAndFlush(new TextWebSocketFrame(GSON.toJson(obj)));
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void closeWithCode(Channel ch, int statusCode, String reason) {
+        try {
+            if (ch != null && ch.isActive()) {
+                ch.writeAndFlush(new CloseWebSocketFrame(statusCode, reason)).addListener(ChannelFutureListener.CLOSE);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private RelayPersistence.AccountRecord findAccountByUsernameIgnoreCase(String username) {
+        for (RelayPersistence.AccountRecord acc : persistence.data().accounts.values()) {
+            if (acc.username != null && acc.username.equalsIgnoreCase(username)) {
+                return acc;
+            }
+        }
+        return null;
+    }
+
+    private String usernameFor(String uuidStr) {
+        UUID u = parseUuidOrNull(uuidStr);
+        if (u != null) {
+            ClientSession s = sessionsByUuid.get(u);
+            if (s != null) return s.username;
+        }
+        RelayPersistence.AccountRecord acc = persistence.data().accounts.get(uuidStr);
+        return acc != null && acc.username != null ? acc.username : "Player";
+    }
+
+    private String resolveConversationTitleFor(RelayPersistence.StoredConversation conv, UUID viewer) {
+        if (conv.group) return conv.title;
+        String vStr = viewer.toString();
+        for (String m : conv.memberUuids) {
+            if (!m.equals(vStr)) {
+                return usernameFor(m);
+            }
+        }
+        return "Direct Message";
+    }
+
+    private static String dmConversationId(UUID a, UUID b) {
+        String s1 = a.toString();
+        String s2 = b.toString();
+        return s1.compareTo(s2) <= 0 ? "dm:" + s1 + ":" + s2 : "dm:" + s2 + ":" + s1;
+    }
+
+    private static Set<String> setFor(Map<String, Set<String>> map, String key) {
+        return map.computeIfAbsent(key, k -> new LinkedHashSet<>());
+    }
+
+    private static Map<String, Long> mapFor(Map<String, Map<String, Long>> map, String key) {
+        return map.computeIfAbsent(key, k -> new LinkedHashMap<>());
+    }
+
+    private static String str(JsonObject obj, String key) {
+        if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) return "";
+        try {
+            return obj.get(key).getAsString();
+        } catch (Exception ex) {
+            return "";
+        }
+    }
+
+    private static UUID parseUuidOrNull(String s) {
+        if (s == null || s.isBlank()) return null;
+        try {
+            UUID u = UUID.fromString(s.trim());
+            return u.equals(new UUID(0L, 0L)) ? null : u;
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    private static String sanitizeUsername(String raw) {
+        if (raw == null) return "";
+        String trimmed = raw.trim();
+        if (trimmed.length() > 32) trimmed = trimmed.substring(0, 32);
+        return trimmed;
+    }
+
+    private void logConnectionCount(String event) {
+        System.out.println("[VoxPhone Relay | Port " + getPort() + " | Active: " + sessionsByUuid.size() + "] " + event);
+    }
+
+    public void shutdownCleanly() {
+        keepAliveScheduler.shutdownNow();
+        persistence.save();
+        try {
+            if (serverChannel != null) {
+                serverChannel.close().syncUninterruptibly();
+            }
+        } catch (Exception ignored) {
+        }
+        if (bossGroup != null) bossGroup.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();
+        if (workerGroup != null) workerGroup.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();
+    }
+}
