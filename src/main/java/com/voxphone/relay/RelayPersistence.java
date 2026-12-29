@@ -90,6 +90,23 @@ public final class RelayPersistence implements AutoCloseable {
         public Map<String, Set<String>> blocked = new LinkedHashMap<>();
         public Map<String, StoredConversation> conversations = new LinkedHashMap<>();
         public Map<String, List<StoredCallRecord>> callRecents = new LinkedHashMap<>();
+        public Map<String, StoredTodoBoard> todoBoards = new LinkedHashMap<>();
+    }
+
+    public static final class StoredTodoItem {
+        public String itemId;
+        public String text;
+        public boolean done;
+        public String authorName;
+        public long updatedAtMs;
+    }
+
+    public static final class StoredTodoBoard {
+        public String boardId;
+        public String title;
+        public List<String> memberUuids = new ArrayList<>();
+        public List<StoredTodoItem> items = new ArrayList<>();
+        public long updatedAtMs;
     }
 
     private final Path dataDir;
@@ -398,6 +415,7 @@ public final class RelayPersistence implements AutoCloseable {
             if (parsed.blocked == null) parsed.blocked = new LinkedHashMap<>();
             if (parsed.conversations == null) parsed.conversations = new LinkedHashMap<>();
             if (parsed.callRecents == null) parsed.callRecents = new LinkedHashMap<>();
+            if (parsed.todoBoards == null) parsed.todoBoards = new LinkedHashMap<>();
         }
         return parsed;
     }
