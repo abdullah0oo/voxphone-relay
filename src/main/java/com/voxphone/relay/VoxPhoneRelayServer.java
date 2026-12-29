@@ -441,6 +441,9 @@ public final class VoxPhoneRelayServer {
                     closeWithCode(ch, 4003, "Token mismatch");
                     return;
                 }
+                if (existing.authToken == null || existing.authToken.isBlank()) {
+                    existing.authToken = authToken;
+                }
                 existing.username = username;
                 existing.lastSeenMs = System.currentTimeMillis();
             } else {
@@ -1053,13 +1056,18 @@ public final class VoxPhoneRelayServer {
     private void handleGameInvite(ClientSession sender, JsonObject msg, String forcedAction) {
         String action = forcedAction != null ? forcedAction : str(msg, "action").toUpperCase(Locale.ROOT);
         if (action.isEmpty()) action = "INVITE";
-        String gameId = sanitizeGameId(str(msg, "gameId"));
-        String matchId = sanitizeMatchId(str(msg, "matchId"));
+        String rawGame = str(msg, "gameId");
+        if (rawGame.isEmpty()) rawGame = str(msg, "gameType");
+        String gameId = sanitizeGameId(rawGame);
+        String rawMatch = str(msg, "matchId");
+        if (rawMatch.isEmpty()) rawMatch = str(msg, "sessionId");
+        String matchId = sanitizeMatchId(rawMatch);
         UUID targetUuid = parseUuidOrNull(str(msg, "targetUuid"));
         String targetUsername = str(msg, "targetUsername").trim();
 
+        // 1. Resolve online socket FIRST: UUID match -> fallback to case-insensitive username among connected sockets
         ClientSession target = findOnlineTargetSession(targetUuid, targetUsername);
-        if (targetUuid == null && target != null) {
+        if (target != null) {
             targetUuid = target.uuid;
         }
         if (targetUuid == null && !targetUsername.isEmpty()) {
@@ -1069,10 +1077,16 @@ public final class VoxPhoneRelayServer {
             }
         }
 
-        if (gameId.isEmpty() || targetUuid == null || targetUuid.equals(sender.uuid)) {
+        if (gameId.isEmpty() || (targetUuid == null && target == null)) {
+            String reason = gameId.isEmpty() ? "Missing gameId." : "Target player '" + targetUsername + "' not found.";
             System.out.println("[VoxPhone Relay] GAME_INVITE rejected (" + action + ") from " + sender.username
-                + " game=" + gameId + " targetUuid=" + targetUuid + " targetUsername=" + targetUsername);
-            sendGameAck(sender, false, "Invalid game invite.");
+                + " reason=" + reason + " raw=" + msg);
+            sendGameInviteAck(sender, false, action, gameId, matchId, targetUsername, reason);
+            return;
+        }
+        if (targetUuid != null && targetUuid.equals(sender.uuid)) {
+            System.out.println("[VoxPhone Relay] GAME_INVITE rejected self-invite from " + sender.username);
+            sendGameInviteAck(sender, false, action, gameId, matchId, targetUsername, "You cannot invite yourself.");
             return;
         }
         if (matchId.isEmpty()) {
@@ -1085,7 +1099,7 @@ public final class VoxPhoneRelayServer {
             String tKey = targetUuid.toString();
             if (setFor(data.blocked, tKey).contains(sKey) || setFor(data.blocked, sKey).contains(tKey)) {
                 System.out.println("[VoxPhone Relay] GAME_INVITE blocked: " + sender.username + " -> " + tKey);
-                sendGameAck(sender, false, "Cannot invite blocked user.");
+                sendGameInviteAck(sender, false, action, gameId, matchId, targetUsername, "Cannot invite blocked user.");
                 return;
             }
         }
@@ -1094,11 +1108,10 @@ public final class VoxPhoneRelayServer {
             target = findOnlineTargetSession(targetUuid, targetUsername);
         }
         if (target == null) {
-            System.out.println("[VoxPhone Relay] GAME_INVITE offline target (" + action + "): "
-                + sender.username + " -> " + (targetUsername.isEmpty() ? targetUuid : targetUsername) + " game=" + gameId);
-            if ("INVITE".equals(action) || "ACCEPT".equals(action)) {
-                sendGameAck(sender, false, "Friend is offline.");
-            }
+            String who = targetUsername.isEmpty() ? targetUuid.toString() : targetUsername;
+            System.out.println("[VoxPhone Relay] GAME_" + action + " target offline: "
+                + sender.username + " -> " + who + " (game=" + gameId + ", onlineUsers=" + sessionsByUuid.size() + ")");
+            sendGameInviteAck(sender, false, action, gameId, matchId, who, "Target player '" + who + "' is offline.");
             return;
         }
 
@@ -1106,26 +1119,40 @@ public final class VoxPhoneRelayServer {
         fwd.addProperty("type", "game_invite");
         fwd.addProperty("action", action);
         fwd.addProperty("gameId", gameId);
+        fwd.addProperty("gameType", gameId);
         fwd.addProperty("matchId", matchId);
+        fwd.addProperty("sessionId", matchId);
         fwd.addProperty("fromUuid", sender.uuid.toString());
         fwd.addProperty("fromUsername", sender.username);
         safeSend(target.channel, fwd);
 
-        System.out.println("[VoxPhone Relay] GAME_" + action + " routed: "
+        System.out.println("[VoxPhone Relay] GAME_" + action + " delivered: "
             + sender.username + " -> " + target.username + " (game=" + gameId + ", match=" + matchId + ")");
 
-        if ("INVITE".equals(action)) {
-            sendGameAck(sender, true, "Invited " + target.username + "!");
-        }
+        String okMsg = switch (action) {
+            case "INVITE" -> "Invite delivered to " + target.username + "!";
+            case "ACCEPT" -> "Accepted match with " + target.username + ".";
+            case "DECLINE" -> "Declined invite from " + target.username + ".";
+            case "CANCEL" -> "Cancelled invite to " + target.username + ".";
+            case "LEAVE" -> "Left match with " + target.username + ".";
+            default -> "Delivered to " + target.username + ".";
+        };
+        sendGameInviteAck(sender, true, action, gameId, matchId, target.username, okMsg);
     }
 
     private void handleGamePayloadForward(ClientSession sender, JsonObject msg, String type, String payloadKey) {
-        String gameId = sanitizeGameId(str(msg, "gameId"));
-        String matchId = sanitizeMatchId(str(msg, "matchId"));
+        String rawGame = str(msg, "gameId");
+        if (rawGame.isEmpty()) rawGame = str(msg, "gameType");
+        String gameId = sanitizeGameId(rawGame);
+        String rawMatch = str(msg, "matchId");
+        if (rawMatch.isEmpty()) rawMatch = str(msg, "sessionId");
+        String matchId = sanitizeMatchId(rawMatch);
         UUID targetUuid = parseUuidOrNull(str(msg, "targetUuid"));
         String targetUsername = str(msg, "targetUsername").trim();
         ClientSession target = findOnlineTargetSession(targetUuid, targetUsername);
         if (gameId.isEmpty() || matchId.isEmpty() || target == null || target.uuid.equals(sender.uuid)) {
+            System.out.println("[VoxPhone Relay] " + type.toUpperCase(Locale.ROOT) + " dropped: sender=" + sender.username
+                + " game=" + gameId + " match=" + matchId + " targetOnline=" + (target != null));
             return;
         }
         JsonElement payload = msg.get(payloadKey);
@@ -1138,7 +1165,9 @@ public final class VoxPhoneRelayServer {
         JsonObject fwd = new JsonObject();
         fwd.addProperty("type", type);
         fwd.addProperty("gameId", gameId);
+        fwd.addProperty("gameType", gameId);
         fwd.addProperty("matchId", matchId);
+        fwd.addProperty("sessionId", matchId);
         fwd.addProperty("fromUuid", sender.uuid.toString());
         fwd.addProperty("fromUsername", sender.username);
         fwd.add(payloadKey, payload);
@@ -1148,9 +1177,25 @@ public final class VoxPhoneRelayServer {
     }
 
     private void sendGameAck(ClientSession session, boolean ok, String message) {
+        sendGameInviteAck(session, ok, "", "", "", "", message);
+    }
+
+    private void sendGameInviteAck(
+        ClientSession session,
+        boolean ok,
+        String action,
+        String gameId,
+        String matchId,
+        String targetUsername,
+        String message
+    ) {
         JsonObject ack = new JsonObject();
-        ack.addProperty("type", "game_ack");
+        ack.addProperty("type", "game_invite_ack");
         ack.addProperty("ok", ok);
+        ack.addProperty("action", action == null ? "" : action);
+        ack.addProperty("gameId", gameId == null ? "" : gameId);
+        ack.addProperty("matchId", matchId == null ? "" : matchId);
+        ack.addProperty("targetUsername", targetUsername == null ? "" : targetUsername);
         ack.addProperty("message", message == null ? "" : message);
         safeSend(session.channel, ack);
     }
