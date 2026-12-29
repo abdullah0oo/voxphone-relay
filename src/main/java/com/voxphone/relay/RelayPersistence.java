@@ -85,6 +85,19 @@ public final class RelayPersistence implements AutoCloseable {
         public int durationSeconds;
     }
 
+    public static final class StoredVoxelPost {
+        public String postId;
+        public String authorUuid;
+        public String authorName;
+        public String caption;
+        public String gifUrl;
+        public int gifWidth;
+        public int gifHeight;
+        public String gifPreviewUrl;
+        public long createdAtMs;
+        public List<String> likedByUuids = new ArrayList<>();
+    }
+
     public static final class RelayStateData {
         public Map<String, AccountRecord> accounts = new LinkedHashMap<>();
         public Map<String, Set<String>> friends = new LinkedHashMap<>();
@@ -93,6 +106,7 @@ public final class RelayPersistence implements AutoCloseable {
         public Map<String, StoredConversation> conversations = new LinkedHashMap<>();
         public Map<String, List<StoredCallRecord>> callRecents = new LinkedHashMap<>();
         public Map<String, StoredTodoBoard> todoBoards = new LinkedHashMap<>();
+        public List<StoredVoxelPost> voxelPosts = new ArrayList<>();
     }
 
     public static final class StoredTodoItem {
@@ -432,6 +446,7 @@ public final class RelayPersistence implements AutoCloseable {
             if (parsed.conversations == null) parsed.conversations = new LinkedHashMap<>();
             if (parsed.callRecents == null) parsed.callRecents = new LinkedHashMap<>();
             if (parsed.todoBoards == null) parsed.todoBoards = new LinkedHashMap<>();
+            if (parsed.voxelPosts == null) parsed.voxelPosts = new ArrayList<>();
         }
         return parsed;
     }
