@@ -346,6 +346,39 @@ public final class VoxPhoneRelayServer {
             case "call_action" -> handleCallAction(session, msg);
             case "voice_audio" -> handleVoiceAudio(session, msg);
             case "video_frame" -> handleVideoFrame(session, msg);
+            case "game_invite" -> {
+                if (!allowRate("ginv:" + session.uuid, 25, 60_000L)) {
+                    sendGameAck(session, false, "Slow down — too many game invites.");
+                    return;
+                }
+                handleGameInvite(session, msg, null);
+            }
+            case "game_accept" -> {
+                if (!allowRate("ginv:" + session.uuid, 25, 60_000L)) {
+                    sendGameAck(session, false, "Slow down — too many game invites.");
+                    return;
+                }
+                handleGameInvite(session, msg, "ACCEPT");
+            }
+            case "game_decline" -> {
+                if (!allowRate("ginv:" + session.uuid, 25, 60_000L)) {
+                    sendGameAck(session, false, "Slow down — too many game invites.");
+                    return;
+                }
+                handleGameInvite(session, msg, "DECLINE");
+            }
+            case "game_move" -> {
+                if (!allowRate("gmov:" + session.uuid, 120, 60_000L)) {
+                    return;
+                }
+                handleGamePayloadForward(session, msg, "game_move", "move");
+            }
+            case "game_state" -> {
+                if (!allowRate("gsta:" + session.uuid, 120, 60_000L)) {
+                    return;
+                }
+                handleGamePayloadForward(session, msg, "game_state", "state");
+            }
             case "request_sync" -> sendFullSync(session);
             default -> {
             }
@@ -997,6 +1030,141 @@ public final class VoxPhoneRelayServer {
         }
         pkt.add("recents", recents);
         safeSend(session.channel, pkt);
+    }
+
+    private ClientSession findOnlineTargetSession(UUID targetUuid, String targetUsername) {
+        if (targetUuid != null) {
+            ClientSession byUuid = sessionsByUuid.get(targetUuid);
+            if (byUuid != null) {
+                return byUuid;
+            }
+        }
+        if (targetUsername != null && !targetUsername.isBlank()) {
+            String wanted = targetUsername.trim();
+            for (ClientSession s : sessionsByUuid.values()) {
+                if (s != null && s.username != null && s.username.equalsIgnoreCase(wanted)) {
+                    return s;
+                }
+            }
+        }
+        return null;
+    }
+
+    private void handleGameInvite(ClientSession sender, JsonObject msg, String forcedAction) {
+        String action = forcedAction != null ? forcedAction : str(msg, "action").toUpperCase(Locale.ROOT);
+        if (action.isEmpty()) action = "INVITE";
+        String gameId = sanitizeGameId(str(msg, "gameId"));
+        String matchId = sanitizeMatchId(str(msg, "matchId"));
+        UUID targetUuid = parseUuidOrNull(str(msg, "targetUuid"));
+        String targetUsername = str(msg, "targetUsername").trim();
+
+        ClientSession target = findOnlineTargetSession(targetUuid, targetUsername);
+        if (targetUuid == null && target != null) {
+            targetUuid = target.uuid;
+        }
+        if (targetUuid == null && !targetUsername.isEmpty()) {
+            synchronized (persistence) {
+                RelayPersistence.AccountRecord acc = findAccountByUsernameIgnoreCase(targetUsername);
+                targetUuid = acc != null ? parseUuidOrNull(acc.uuid) : null;
+            }
+        }
+
+        if (gameId.isEmpty() || targetUuid == null || targetUuid.equals(sender.uuid)) {
+            System.out.println("[VoxPhone Relay] GAME_INVITE rejected (" + action + ") from " + sender.username
+                + " game=" + gameId + " targetUuid=" + targetUuid + " targetUsername=" + targetUsername);
+            sendGameAck(sender, false, "Invalid game invite.");
+            return;
+        }
+        if (matchId.isEmpty()) {
+            matchId = UUID.randomUUID().toString().substring(0, 12);
+        }
+
+        synchronized (persistence) {
+            RelayPersistence.RelayStateData data = persistence.data();
+            String sKey = sender.uuid.toString();
+            String tKey = targetUuid.toString();
+            if (setFor(data.blocked, tKey).contains(sKey) || setFor(data.blocked, sKey).contains(tKey)) {
+                System.out.println("[VoxPhone Relay] GAME_INVITE blocked: " + sender.username + " -> " + tKey);
+                sendGameAck(sender, false, "Cannot invite blocked user.");
+                return;
+            }
+        }
+
+        if (target == null) {
+            target = findOnlineTargetSession(targetUuid, targetUsername);
+        }
+        if (target == null) {
+            System.out.println("[VoxPhone Relay] GAME_INVITE offline target (" + action + "): "
+                + sender.username + " -> " + (targetUsername.isEmpty() ? targetUuid : targetUsername) + " game=" + gameId);
+            if ("INVITE".equals(action) || "ACCEPT".equals(action)) {
+                sendGameAck(sender, false, "Friend is offline.");
+            }
+            return;
+        }
+
+        JsonObject fwd = new JsonObject();
+        fwd.addProperty("type", "game_invite");
+        fwd.addProperty("action", action);
+        fwd.addProperty("gameId", gameId);
+        fwd.addProperty("matchId", matchId);
+        fwd.addProperty("fromUuid", sender.uuid.toString());
+        fwd.addProperty("fromUsername", sender.username);
+        safeSend(target.channel, fwd);
+
+        System.out.println("[VoxPhone Relay] GAME_" + action + " routed: "
+            + sender.username + " -> " + target.username + " (game=" + gameId + ", match=" + matchId + ")");
+
+        if ("INVITE".equals(action)) {
+            sendGameAck(sender, true, "Invited " + target.username + "!");
+        }
+    }
+
+    private void handleGamePayloadForward(ClientSession sender, JsonObject msg, String type, String payloadKey) {
+        String gameId = sanitizeGameId(str(msg, "gameId"));
+        String matchId = sanitizeMatchId(str(msg, "matchId"));
+        UUID targetUuid = parseUuidOrNull(str(msg, "targetUuid"));
+        String targetUsername = str(msg, "targetUsername").trim();
+        ClientSession target = findOnlineTargetSession(targetUuid, targetUsername);
+        if (gameId.isEmpty() || matchId.isEmpty() || target == null || target.uuid.equals(sender.uuid)) {
+            return;
+        }
+        JsonElement payload = msg.get(payloadKey);
+        if (payload == null || !payload.isJsonObject()) {
+            return;
+        }
+        if (GSON.toJson(payload).length() > 16_384) {
+            return;
+        }
+        JsonObject fwd = new JsonObject();
+        fwd.addProperty("type", type);
+        fwd.addProperty("gameId", gameId);
+        fwd.addProperty("matchId", matchId);
+        fwd.addProperty("fromUuid", sender.uuid.toString());
+        fwd.addProperty("fromUsername", sender.username);
+        fwd.add(payloadKey, payload);
+        safeSend(target.channel, fwd);
+        System.out.println("[VoxPhone Relay] " + type.toUpperCase(Locale.ROOT) + " routed: "
+            + sender.username + " -> " + target.username + " (game=" + gameId + ", match=" + matchId + ")");
+    }
+
+    private void sendGameAck(ClientSession session, boolean ok, String message) {
+        JsonObject ack = new JsonObject();
+        ack.addProperty("type", "game_ack");
+        ack.addProperty("ok", ok);
+        ack.addProperty("message", message == null ? "" : message);
+        safeSend(session.channel, ack);
+    }
+
+    private static String sanitizeGameId(String raw) {
+        if (raw == null) return "";
+        String cleaned = raw.trim().toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_-]", "");
+        return cleaned.length() > 24 ? cleaned.substring(0, 24) : cleaned;
+    }
+
+    private static String sanitizeMatchId(String raw) {
+        if (raw == null) return "";
+        String cleaned = raw.trim().replaceAll("[^A-Za-z0-9_-]", "");
+        return cleaned.length() > 36 ? cleaned.substring(0, 36) : cleaned;
     }
 
     private void sendFullSync(ClientSession session) {
