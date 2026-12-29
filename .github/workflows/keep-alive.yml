@@ -1,0 +1,24 @@
+name: Keep VoxPhone Relay Awake 24/7
+
+on:
+  schedule:
+    # Ping every 10 minutes (Render Free sleeps after 15 minutes of inactivity).
+    # GET /health returns 200 OK in memory without touching Neon Postgres, so Neon still scales to zero!
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Ping VoxPhone Relay /health
+        run: |
+          echo "Pinging https://voxphone-relay.onrender.com/health at $(date -u +"%Y-%m-%d %H:%M:%S UTC")"
+          status=$(curl -sS -o /tmp/health.txt -w "%{http_code}" --max-time 75 --retry 2 --retry-delay 5 https://voxphone-relay.onrender.com/health)
+          body=$(cat /tmp/health.txt)
+          echo "HTTP $status -> $body"
+          if [ "$status" -ne 200 ]; then
+            echo "Health check failed with HTTP $status"
+            exit 1
+          fi
