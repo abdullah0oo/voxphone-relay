@@ -1,0 +1,88 @@
+plugins {
+    id 'java'
+}
+
+group = 'com.voxphone'
+version = '1.0.0'
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    // Netty HTTP + RFC 6455 WebSocket on a single port (supports Render.com GET / & /health + WS upgrade)
+    implementation 'io.netty:netty-codec-http:4.1.115.Final'
+    // Optional PostgreSQL persistence when DATABASE_URL is provided (falls back to relay_state.json)
+    implementation 'org.postgresql:postgresql:42.7.4'
+    implementation 'com.google.code.gson:gson:2.11.0'
+    implementation 'org.slf4j:slf4j-simple:2.0.16'
+
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    it.options.encoding = 'UTF-8'
+    it.options.release = 21
+}
+
+tasks.named('test', Test) {
+    useJUnitPlatform()
+    testLogging {
+        events 'passed', 'skipped', 'failed'
+    }
+    doFirst {
+        boolean isWindows = System.getProperty('os.name', '').toLowerCase(Locale.ROOT).contains('win')
+        boolean hasNonAscii = !projectDir.absolutePath.chars().allMatch { it < 128 }
+        if (isWindows && hasNonAscii) {
+            File asciiRoot = new File(System.getProperty('java.io.tmpdir'), 'voxphone-relay-test-cp-' + Integer.toHexString(projectDir.absolutePath.hashCode()))
+            if (asciiRoot.exists()) {
+                asciiRoot.deleteDir()
+            }
+            asciiRoot.mkdirs()
+            List<File> mapped = []
+            int idx = 0
+            classpath.files.each { File f ->
+                if (!f.absolutePath.chars().allMatch { it < 128 } && f.exists()) {
+                    File target = new File(asciiRoot, 'cp_' + (idx++) + (f.isDirectory() ? '' : '_' + f.name))
+                    if (f.isDirectory()) {
+                        copy { from f; into target }
+                    } else {
+                        copy { from f; into asciiRoot; rename { target.name } }
+                    }
+                    mapped.add(target)
+                } else {
+                    mapped.add(f)
+                }
+            }
+            classpath = files(mapped)
+        }
+    }
+}
+
+jar {
+    archiveFileName = 'voxphone-relay.jar'
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    manifest {
+        attributes(
+            'Main-Class': 'com.voxphone.relay.RelayServerMain',
+            'Implementation-Title': 'VoxPhone Standalone Relay Server',
+            'Implementation-Version': project.version
+        )
+    }
+    from {
+        configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) }
+    } {
+        exclude 'META-INF/*.SF'
+        exclude 'META-INF/*.DSA'
+        exclude 'META-INF/*.RSA'
+        exclude 'META-INF/INDEX.LIST'
+        exclude 'module-info.class'
+    }
+}
