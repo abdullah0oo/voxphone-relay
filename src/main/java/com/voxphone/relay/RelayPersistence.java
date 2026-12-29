@@ -2,28 +2,49 @@ package com.voxphone.relay;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
 
 import java.io.IOException;
 import java.net.URI;
 import java.net.URLDecoder;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.sql.*;
-import java.util.*;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * Dual-mode persistence repository for VoxPhone Relay Server:
- * - If DATABASE_URL (PostgreSQL) is configured (e.g. Render.com managed Postgres), stores and loads
- *   the relay JSON state inside table `voxphone_relay_state` so data survives ephemeral container restarts.
+ * - If DATABASE_URL (PostgreSQL) is configured (e.g. Neon serverless Postgres or Render Postgres),
+ *   stores and loads relay JSON state in `voxphone_relay_state` over a Neon-tuned HikariCP pool
+ *   with automatic SSL (`sslmode=require`), PgBouncer compatibility (`prepareThreshold=0`),
+ *   scale-to-zero friendly idle closing (`minimumIdle=0`), and automatic retry/reconnect on cold starts.
  * - Otherwise falls back cleanly to atomic local JSON persistence (`relay_state.json`).
  */
-public final class RelayPersistence {
+public final class RelayPersistence implements AutoCloseable {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final String STATE_ROW_ID = "main";
+    private static final int MAX_PG_ATTEMPTS = 3;
 
     public record JdbcTarget(String jdbcUrl, String username, String password) {}
+
+    @FunctionalInterface
+    private interface SqlWork<T> {
+        T run(Connection conn) throws SQLException;
+    }
 
     public static final class AccountRecord {
         public String uuid;
@@ -74,6 +95,8 @@ public final class RelayPersistence {
     private final Path dataDir;
     private final Path stateFile;
     private final JdbcTarget pgTarget;
+    private final String pgRedactedEndpoint;
+    private HikariDataSource dataSource;
     private boolean postgresActive;
     private RelayStateData state;
 
@@ -85,7 +108,14 @@ public final class RelayPersistence {
         this.dataDir = dataDir.toAbsolutePath().normalize();
         this.stateFile = this.dataDir.resolve("relay_state.json");
         this.pgTarget = parsePostgresUrl(databaseUrl);
-        this.postgresActive = this.pgTarget != null && initPostgresTable();
+        this.pgRedactedEndpoint = extractRedactedEndpoint(this.pgTarget);
+        if (this.pgTarget != null) {
+            this.dataSource = createHikariPool(this.pgTarget);
+            this.postgresActive = this.dataSource != null && initPostgresTable();
+            if (!this.postgresActive && this.dataSource != null) {
+                closePoolQuietly();
+            }
+        }
         this.state = load();
     }
 
@@ -94,7 +124,10 @@ public final class RelayPersistence {
     }
 
     public String storageDescription() {
-        return postgresActive ? "PostgreSQL (DATABASE_URL)" : ("Local JSON (" + stateFile + ")");
+        if (postgresActive) {
+            return "PostgreSQL (DATABASE_URL -> " + pgRedactedEndpoint + ", HikariCP auto-reconnect)";
+        }
+        return "Local JSON (" + stateFile + ")";
     }
 
     public synchronized RelayStateData data() {
@@ -102,69 +135,217 @@ public final class RelayPersistence {
     }
 
     /**
-     * Parses Render.com / Heroku / standard PostgreSQL URLs into a JDBC connection target:
-     * supports `postgres://user:pass@host[:port]/db[?params]`, `postgresql://...`, and `jdbc:postgresql://...`.
+     * Parses Neon / Render / Heroku / standard PostgreSQL URLs into a pgjdbc connection target:
+     * - Supports `postgres://user:pass@host[:port]/db[?params]`, `postgresql://...`, and `jdbc:postgresql://...`
+     * - Translates libpq `channel_binding` to pgjdbc `channelBinding`
+     * - Enforces `sslmode=require` on external hosts (e.g. `*.neon.tech`) when not explicitly specified
+     * - Sets `prepareThreshold=0` on `-pooler` endpoints (Neon PgBouncer transaction mode) to avoid prepared statement conflicts
      */
     public static JdbcTarget parsePostgresUrl(String rawUrl) {
         if (rawUrl == null || rawUrl.isBlank()) {
             return null;
         }
         String trimmed = rawUrl.trim();
-        if (trimmed.startsWith("jdbc:postgresql://")) {
-            return new JdbcTarget(trimmed, null, null);
+        // Strip accidental surrounding quotes from env files
+        if ((trimmed.startsWith("\"") && trimmed.endsWith("\""))
+            || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+            trimmed = trimmed.substring(1, trimmed.length() - 1).trim();
         }
-        if (trimmed.startsWith("postgres://") || trimmed.startsWith("postgresql://")) {
-            try {
-                String normalized = trimmed.startsWith("postgres://")
-                    ? "postgresql://" + trimmed.substring("postgres://".length())
-                    : trimmed;
-                URI uri = URI.create(normalized);
-                String host = uri.getHost();
-                if (host == null || host.isBlank()) return null;
-                int port = uri.getPort() > 0 ? uri.getPort() : 5432;
-                String path = uri.getPath() == null ? "" : uri.getPath();
-                String query = uri.getRawQuery();
-                String jdbc = "jdbc:postgresql://" + host + ":" + port + path
-                    + (query != null && !query.isBlank() ? "?" + query : "");
+        if (trimmed.isBlank()) {
+            return null;
+        }
 
-                String user = null;
-                String pass = null;
-                String userInfo = uri.getRawUserInfo();
-                if (userInfo != null && !userInfo.isBlank()) {
-                    int colon = userInfo.indexOf(':');
-                    if (colon >= 0) {
-                        user = URLDecoder.decode(userInfo.substring(0, colon), StandardCharsets.UTF_8);
-                        pass = URLDecoder.decode(userInfo.substring(colon + 1), StandardCharsets.UTF_8);
-                    } else {
-                        user = URLDecoder.decode(userInfo, StandardCharsets.UTF_8);
-                    }
-                }
-                return new JdbcTarget(jdbc, user, pass);
-            } catch (Exception ex) {
-                System.err.println("[VoxPhone Relay] Invalid DATABASE_URL format: " + ex.getMessage());
-                return null;
-            }
+        boolean alreadyJdbc = trimmed.startsWith("jdbc:postgresql://");
+        String parseable;
+        if (alreadyJdbc) {
+            parseable = "postgresql://" + trimmed.substring("jdbc:postgresql://".length());
+        } else if (trimmed.startsWith("postgres://")) {
+            parseable = "postgresql://" + trimmed.substring("postgres://".length());
+        } else if (trimmed.startsWith("postgresql://")) {
+            parseable = trimmed;
+        } else {
+            return null;
         }
-        return null;
+
+        try {
+            URI uri = URI.create(parseable);
+            String host = uri.getHost();
+            if (host == null || host.isBlank()) return null;
+            int port = uri.getPort() > 0 ? uri.getPort() : 5432;
+            String path = uri.getPath() == null || uri.getPath().isBlank() ? "/postgres" : uri.getPath();
+
+            Map<String, String> params = parseQueryParams(uri.getRawQuery());
+
+            // Map libpq `channel_binding` parameter to pgjdbc's camelCase `channelBinding`
+            if (params.containsKey("channel_binding")) {
+                String cb = params.remove("channel_binding");
+                params.putIfAbsent("channelBinding", cb);
+            }
+
+            // Ensure SSL is required for external hosts (e.g., Neon *.neon.tech) if not explicitly configured
+            if (isExternalHost(host) && !containsKeyIgnoreCase(params, "sslmode")) {
+                params.put("sslmode", "require");
+            }
+
+            // Neon PgBouncer transaction poolers (`-pooler.`) require client-side prepareThreshold=0
+            if (isPooledHost(host) && !containsKeyIgnoreCase(params, "prepareThreshold")) {
+                params.put("prepareThreshold", "0");
+            }
+
+            String queryStr = encodeQueryParams(params);
+            String jdbc = "jdbc:postgresql://" + host + ":" + port + path
+                + (queryStr.isEmpty() ? "" : "?" + queryStr);
+
+            String user = null;
+            String pass = null;
+            String userInfo = uri.getRawUserInfo();
+            if (userInfo != null && !userInfo.isBlank()) {
+                int colon = userInfo.indexOf(':');
+                if (colon >= 0) {
+                    user = URLDecoder.decode(userInfo.substring(0, colon), StandardCharsets.UTF_8);
+                    pass = URLDecoder.decode(userInfo.substring(colon + 1), StandardCharsets.UTF_8);
+                } else {
+                    user = URLDecoder.decode(userInfo, StandardCharsets.UTF_8);
+                }
+            }
+            return new JdbcTarget(jdbc, user, pass);
+        } catch (Exception ex) {
+            System.err.println("[VoxPhone Relay] Invalid DATABASE_URL format: " + ex.getMessage());
+            return null;
+        }
     }
 
-    private Connection openPgConnection() throws SQLException {
-        if (pgTarget.username() != null) {
-            return DriverManager.getConnection(pgTarget.jdbcUrl(), pgTarget.username(), pgTarget.password());
+    private static boolean isExternalHost(String host) {
+        String lower = host.toLowerCase(Locale.ROOT);
+        if ("localhost".equals(lower) || "127.0.0.1".equals(lower) || "::1".equals(lower)) {
+            return false;
         }
-        return DriverManager.getConnection(pgTarget.jdbcUrl());
+        // Render private internal hostnames (e.g. dpg-xxx-a) have no dots; external FQDNs (e.g. *.neon.tech) do
+        return lower.contains(".");
+    }
+
+    private static boolean isPooledHost(String host) {
+        String lower = host.toLowerCase(Locale.ROOT);
+        return lower.contains("-pooler.") || lower.contains("pgbouncer");
+    }
+
+    private static boolean containsKeyIgnoreCase(Map<String, String> map, String target) {
+        for (String k : map.keySet()) {
+            if (k.equalsIgnoreCase(target)) return true;
+        }
+        return false;
+    }
+
+    private static Map<String, String> parseQueryParams(String rawQuery) {
+        Map<String, String> map = new LinkedHashMap<>();
+        if (rawQuery == null || rawQuery.isBlank()) return map;
+        for (String pair : rawQuery.split("&")) {
+            if (pair.isBlank()) continue;
+            int eq = pair.indexOf('=');
+            if (eq >= 0) {
+                String k = URLDecoder.decode(pair.substring(0, eq), StandardCharsets.UTF_8);
+                String v = URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8);
+                map.put(k, v);
+            } else {
+                map.put(URLDecoder.decode(pair, StandardCharsets.UTF_8), "");
+            }
+        }
+        return map;
+    }
+
+    private static String encodeQueryParams(Map<String, String> params) {
+        if (params.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, String> e : params.entrySet()) {
+            if (sb.length() > 0) sb.append('&');
+            sb.append(URLEncoder.encode(e.getKey(), StandardCharsets.UTF_8));
+            if (e.getValue() != null && !e.getValue().isEmpty()) {
+                sb.append('=').append(URLEncoder.encode(e.getValue(), StandardCharsets.UTF_8));
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String extractRedactedEndpoint(JdbcTarget target) {
+        if (target == null) return "none";
+        try {
+            URI uri = URI.create("postgresql://" + target.jdbcUrl().substring("jdbc:postgresql://".length()));
+            return uri.getHost() + (uri.getPath() != null ? uri.getPath() : "");
+        } catch (Exception ex) {
+            return "configured";
+        }
+    }
+
+    private static HikariDataSource createHikariPool(JdbcTarget target) {
+        try {
+            HikariConfig hc = new HikariConfig();
+            hc.setPoolName("voxphone-relay-pg");
+            hc.setJdbcUrl(target.jdbcUrl());
+            if (target.username() != null) {
+                hc.setUsername(target.username());
+            }
+            if (target.password() != null) {
+                hc.setPassword(target.password());
+            }
+            // Scale-to-zero friendly pooling for Neon Serverless Postgres:
+            // minimumIdle=0 + keepaliveTime=0 allows idle compute to suspend cleanly without wasting CU-hours,
+            // while maxLifetime=4m (< Neon's 5m suspend window) and connectionTimeout=25s handle cold starts smoothly.
+            hc.setMinimumIdle(0);
+            hc.setMaximumPoolSize(4);
+            hc.setIdleTimeout(60_000L);
+            hc.setMaxLifetime(240_000L);
+            hc.setConnectionTimeout(25_000L);
+            hc.setValidationTimeout(5_000L);
+            hc.setKeepaliveTime(0L);
+            hc.setInitializationFailTimeout(-1L); // let initPostgresTable() run with explicit retries
+            hc.addDataSourceProperty("connectTimeout", "15");
+            hc.addDataSourceProperty("socketTimeout", "30");
+            hc.addDataSourceProperty("tcpKeepAlive", "true");
+            hc.addDataSourceProperty("ApplicationName", "voxphone-relay");
+            return new HikariDataSource(hc);
+        } catch (Exception ex) {
+            System.err.println("[VoxPhone Relay] Failed to initialize PostgreSQL pool: " + ex.getMessage());
+            return null;
+        }
+    }
+
+    private <T> T executePgWithRetry(String opName, SqlWork<T> work) throws SQLException {
+        SQLException last = null;
+        for (int attempt = 1; attempt <= MAX_PG_ATTEMPTS; attempt++) {
+            try (Connection conn = dataSource.getConnection()) {
+                return work.run(conn);
+            } catch (SQLException ex) {
+                last = ex;
+                if (attempt < MAX_PG_ATTEMPTS) {
+                    long delayMs = attempt * 750L;
+                    System.err.println("[VoxPhone Relay] PostgreSQL " + opName + " attempt " + attempt
+                        + " failed (" + ex.getMessage() + "); reconnecting in " + delayMs + "ms...");
+                    try {
+                        Thread.sleep(delayMs);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            }
+        }
+        throw last != null ? last : new SQLException("PostgreSQL " + opName + " failed");
     }
 
     private boolean initPostgresTable() {
-        try (Connection conn = openPgConnection();
-             Statement stmt = conn.createStatement()) {
-            stmt.executeUpdate(
-                "CREATE TABLE IF NOT EXISTS voxphone_relay_state (" +
-                "id TEXT PRIMARY KEY, " +
-                "payload TEXT NOT NULL, " +
-                "updated_at BIGINT NOT NULL" +
-                ")"
-            );
+        try {
+            executePgWithRetry("initTable", conn -> {
+                try (Statement stmt = conn.createStatement()) {
+                    stmt.executeUpdate(
+                        "CREATE TABLE IF NOT EXISTS voxphone_relay_state (" +
+                        "id TEXT PRIMARY KEY, " +
+                        "payload TEXT NOT NULL, " +
+                        "updated_at BIGINT NOT NULL" +
+                        ")"
+                    );
+                }
+                return null;
+            });
             return true;
         } catch (Exception ex) {
             System.err.println("[VoxPhone Relay] PostgreSQL unavailable, falling back to local relay_state.json: " + ex.getMessage());
@@ -173,21 +354,24 @@ public final class RelayPersistence {
     }
 
     private RelayStateData load() {
-        if (postgresActive) {
-            try (Connection conn = openPgConnection();
-                 PreparedStatement ps = conn.prepareStatement("SELECT payload FROM voxphone_relay_state WHERE id = ?")) {
-                ps.setString(1, STATE_ROW_ID);
-                try (ResultSet rs = ps.executeQuery()) {
-                    if (rs.next()) {
-                        String json = rs.getString(1);
-                        RelayStateData parsed = parseStateJson(json);
-                        if (parsed != null) return parsed;
+        if (postgresActive && dataSource != null) {
+            try {
+                RelayStateData loaded = executePgWithRetry("load", conn -> {
+                    try (PreparedStatement ps = conn.prepareStatement("SELECT payload FROM voxphone_relay_state WHERE id = ?")) {
+                        ps.setString(1, STATE_ROW_ID);
+                        try (ResultSet rs = ps.executeQuery()) {
+                            if (rs.next()) {
+                                return parseStateJson(rs.getString(1));
+                            }
+                        }
                     }
-                }
-                return new RelayStateData();
+                    return null;
+                });
+                return loaded != null ? loaded : new RelayStateData();
             } catch (Exception ex) {
                 System.err.println("[VoxPhone Relay] Failed to load state from PostgreSQL, falling back to file: " + ex.getMessage());
                 postgresActive = false;
+                closePoolQuietly();
             }
         }
 
@@ -220,18 +404,22 @@ public final class RelayPersistence {
 
     public synchronized void save() {
         String json = GSON.toJson(state);
-        if (postgresActive) {
-            try (Connection conn = openPgConnection();
-                 PreparedStatement ps = conn.prepareStatement(
-                     "INSERT INTO voxphone_relay_state (id, payload, updated_at) VALUES (?, ?, ?) " +
-                     "ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at")) {
-                ps.setString(1, STATE_ROW_ID);
-                ps.setString(2, json);
-                ps.setLong(3, System.currentTimeMillis());
-                ps.executeUpdate();
+        if (postgresActive && dataSource != null) {
+            try {
+                executePgWithRetry("save", conn -> {
+                    try (PreparedStatement ps = conn.prepareStatement(
+                        "INSERT INTO voxphone_relay_state (id, payload, updated_at) VALUES (?, ?, ?) " +
+                        "ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at")) {
+                        ps.setString(1, STATE_ROW_ID);
+                        ps.setString(2, json);
+                        ps.setLong(3, System.currentTimeMillis());
+                        ps.executeUpdate();
+                    }
+                    return null;
+                });
                 return;
             } catch (Exception ex) {
-                System.err.println("[VoxPhone Relay] Failed to persist state to PostgreSQL: " + ex.getMessage());
+                System.err.println("[VoxPhone Relay] Failed to persist state to PostgreSQL after retries: " + ex.getMessage());
             }
         }
 
@@ -247,5 +435,20 @@ public final class RelayPersistence {
         } catch (IOException ex) {
             System.err.println("[VoxPhone Relay] Failed to persist relay_state.json: " + ex.getMessage());
         }
+    }
+
+    private void closePoolQuietly() {
+        if (dataSource != null) {
+            try {
+                dataSource.close();
+            } catch (Exception ignored) {
+            }
+            dataSource = null;
+        }
+    }
+
+    @Override
+    public synchronized void close() {
+        closePoolQuietly();
     }
 }

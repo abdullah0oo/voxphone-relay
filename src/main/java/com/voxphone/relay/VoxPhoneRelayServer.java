@@ -1269,6 +1269,7 @@ public final class VoxPhoneRelayServer {
     public void shutdownCleanly() {
         keepAliveScheduler.shutdownNow();
         persistence.save();
+        persistence.close();
         try {
             if (serverChannel != null) {
                 serverChannel.close().syncUninterruptibly();
