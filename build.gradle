@@ -14,6 +14,7 @@ dependencies {
     implementation 'io.netty:netty-codec-http:4.1.115.Final'
     // Optional PostgreSQL persistence when DATABASE_URL is provided (falls back to relay_state.json)
     implementation 'org.postgresql:postgresql:42.7.4'
+    implementation 'com.zaxxer:HikariCP:6.2.1'
     implementation 'com.google.code.gson:gson:2.11.0'
     implementation 'org.slf4j:slf4j-simple:2.0.16'
 
