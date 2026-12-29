@@ -41,6 +41,8 @@ public final class RelayPersistence implements AutoCloseable {
 
     public record JdbcTarget(String jdbcUrl, String username, String password) {}
 
+    public record StoredVoiceNote(String noteId, String payloadB64, int durationMs, long createdAtMs) {}
+
     @FunctionalInterface
     private interface SqlWork<T> {
         T run(Connection conn) throws SQLException;
@@ -111,6 +113,7 @@ public final class RelayPersistence implements AutoCloseable {
 
     private final Path dataDir;
     private final Path stateFile;
+    private final Path voiceNotesDir;
     private final JdbcTarget pgTarget;
     private final String pgRedactedEndpoint;
     private HikariDataSource dataSource;
@@ -124,6 +127,7 @@ public final class RelayPersistence implements AutoCloseable {
     public RelayPersistence(Path dataDir, String databaseUrl) {
         this.dataDir = dataDir.toAbsolutePath().normalize();
         this.stateFile = this.dataDir.resolve("relay_state.json");
+        this.voiceNotesDir = this.dataDir.resolve("voice_notes");
         this.pgTarget = parsePostgresUrl(databaseUrl);
         this.pgRedactedEndpoint = extractRedactedEndpoint(this.pgTarget);
         if (this.pgTarget != null) {
@@ -360,6 +364,18 @@ public final class RelayPersistence implements AutoCloseable {
                         "updated_at BIGINT NOT NULL" +
                         ")"
                     );
+                    stmt.executeUpdate(
+                        "CREATE TABLE IF NOT EXISTS voxphone_voice_notes (" +
+                        "note_id TEXT PRIMARY KEY, " +
+                        "payload_b64 TEXT NOT NULL, " +
+                        "duration_ms INTEGER NOT NULL, " +
+                        "created_at BIGINT NOT NULL" +
+                        ")"
+                    );
+                    stmt.executeUpdate(
+                        "CREATE INDEX IF NOT EXISTS idx_voxphone_voice_notes_created_at " +
+                        "ON voxphone_voice_notes (created_at)"
+                    );
                 }
                 return null;
             });
@@ -453,6 +469,138 @@ public final class RelayPersistence implements AutoCloseable {
         } catch (IOException ex) {
             System.err.println("[VoxPhone Relay] Failed to persist relay_state.json: " + ex.getMessage());
         }
+    }
+
+    public synchronized boolean saveVoiceNote(String noteId, String payloadB64, int durationMs, long createdAtMs) {
+        String safeId = sanitizeVoiceNoteId(noteId);
+        if (safeId.isEmpty() || payloadB64 == null || payloadB64.isEmpty()) {
+            return false;
+        }
+        if (postgresActive && dataSource != null) {
+            try {
+                executePgWithRetry("saveVoiceNote", conn -> {
+                    try (PreparedStatement ps = conn.prepareStatement(
+                        "INSERT INTO voxphone_voice_notes (note_id, payload_b64, duration_ms, created_at) VALUES (?, ?, ?, ?) " +
+                        "ON CONFLICT (note_id) DO UPDATE SET payload_b64 = EXCLUDED.payload_b64, duration_ms = EXCLUDED.duration_ms, created_at = EXCLUDED.created_at")) {
+                        ps.setString(1, safeId);
+                        ps.setString(2, payloadB64);
+                        ps.setInt(3, durationMs);
+                        ps.setLong(4, createdAtMs);
+                        ps.executeUpdate();
+                    }
+                    return null;
+                });
+                return true;
+            } catch (Exception ex) {
+                System.err.println("[VoxPhone Relay] Failed to store voice note in PostgreSQL: " + ex.getMessage());
+                return false;
+            }
+        }
+        try {
+            Files.createDirectories(voiceNotesDir);
+            StoredVoiceNote note = new StoredVoiceNote(safeId, payloadB64, durationMs, createdAtMs);
+            Path target = voiceNotesDir.resolve(safeId + ".json");
+            Files.writeString(target, GSON.toJson(note), StandardCharsets.UTF_8);
+            return true;
+        } catch (IOException ex) {
+            System.err.println("[VoxPhone Relay] Failed to store local voice note: " + ex.getMessage());
+            return false;
+        }
+    }
+
+    public synchronized StoredVoiceNote loadVoiceNote(String noteId, long minCreatedAtMs) {
+        String safeId = sanitizeVoiceNoteId(noteId);
+        if (safeId.isEmpty()) return null;
+
+        if (postgresActive && dataSource != null) {
+            try {
+                return executePgWithRetry("loadVoiceNote", conn -> {
+                    try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT payload_b64, duration_ms, created_at FROM voxphone_voice_notes WHERE note_id = ?")) {
+                        ps.setString(1, safeId);
+                        try (ResultSet rs = ps.executeQuery()) {
+                            if (rs.next()) {
+                                String b64 = rs.getString(1);
+                                int dur = rs.getInt(2);
+                                long created = rs.getLong(3);
+                                if (created < minCreatedAtMs) {
+                                    return null;
+                                }
+                                return new StoredVoiceNote(safeId, b64, dur, created);
+                            }
+                        }
+                    }
+                    return null;
+                });
+            } catch (Exception ex) {
+                System.err.println("[VoxPhone Relay] Failed to load voice note from PostgreSQL: " + ex.getMessage());
+                return null;
+            }
+        }
+
+        Path target = voiceNotesDir.resolve(safeId + ".json");
+        if (!Files.isRegularFile(target)) return null;
+        try {
+            StoredVoiceNote note = GSON.fromJson(Files.readString(target, StandardCharsets.UTF_8), StoredVoiceNote.class);
+            if (note == null || note.createdAtMs() < minCreatedAtMs) {
+                Files.deleteIfExists(target);
+                return null;
+            }
+            return note;
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    public synchronized int purgeExpiredVoiceNotes(long cutoffTimestampMs) {
+        if (postgresActive && dataSource != null) {
+            try {
+                return executePgWithRetry("purgeVoiceNotes", conn -> {
+                    try (PreparedStatement ps = conn.prepareStatement(
+                        "DELETE FROM voxphone_voice_notes WHERE created_at < ?")) {
+                        ps.setLong(1, cutoffTimestampMs);
+                        return ps.executeUpdate();
+                    }
+                });
+            } catch (Exception ex) {
+                System.err.println("[VoxPhone Relay] Failed to purge expired PostgreSQL voice notes: " + ex.getMessage());
+                return 0;
+            }
+        }
+
+        int deleted = 0;
+        if (!Files.isDirectory(voiceNotesDir)) return 0;
+        try (var stream = Files.list(voiceNotesDir)) {
+            List<Path> files = stream.filter(Files::isRegularFile).toList();
+            for (Path p : files) {
+                try {
+                    StoredVoiceNote note = GSON.fromJson(Files.readString(p, StandardCharsets.UTF_8), StoredVoiceNote.class);
+                    if (note == null || note.createdAtMs() < cutoffTimestampMs) {
+                        if (Files.deleteIfExists(p)) {
+                            deleted++;
+                        }
+                    }
+                } catch (Exception ex) {
+                    if (Files.deleteIfExists(p)) {
+                        deleted++;
+                    }
+                }
+            }
+        } catch (IOException ignored) {
+        }
+        return deleted;
+    }
+
+    private static String sanitizeVoiceNoteId(String raw) {
+        if (raw == null || raw.isBlank()) return "";
+        StringBuilder sb = new StringBuilder(Math.min(48, raw.length()));
+        for (int i = 0; i < raw.length() && sb.length() < 48; i++) {
+            char c = raw.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     private void closePoolQuietly() {
