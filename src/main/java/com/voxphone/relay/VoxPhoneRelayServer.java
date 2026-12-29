@@ -379,6 +379,33 @@ public final class VoxPhoneRelayServer {
                 }
                 handleGamePayloadForward(session, msg, "game_state", "state");
             }
+            case "waypoint_share" -> {
+                if (!allowRate("wp:" + session.uuid, 25, 60_000L)) {
+                    sendSimpleAck(session, "waypoint_ack", false, "Slow down — too many waypoint shares.");
+                    return;
+                }
+                handleWaypointShare(session, msg);
+            }
+            case "todo_action" -> {
+                if (!allowRate("todo:" + session.uuid, 60, 60_000L)) {
+                    sendSimpleAck(session, "todo_ack", false, "Slow down — too many checklist updates.");
+                    return;
+                }
+                handleTodoAction(session, msg);
+            }
+            case "yt_sync_invite" -> {
+                if (!allowRate("yti:" + session.uuid, 25, 60_000L)) {
+                    sendYtSyncAck(session, false, "", "", "Slow down — too many Watch Together invites.");
+                    return;
+                }
+                handleYtSyncInvite(session, msg);
+            }
+            case "yt_sync_state" -> {
+                if (!allowRate("yts:" + session.uuid, 90, 60_000L)) {
+                    return;
+                }
+                handleYtSyncState(session, msg);
+            }
             case "request_sync" -> sendFullSync(session);
             default -> {
             }
@@ -1212,10 +1239,342 @@ public final class VoxPhoneRelayServer {
         return cleaned.length() > 36 ? cleaned.substring(0, 36) : cleaned;
     }
 
+    private void handleWaypointShare(ClientSession sender, JsonObject msg) {
+        UUID targetUuid = parseUuidOrNull(str(msg, "targetUuid"));
+        String targetUsername = str(msg, "targetUsername").trim();
+        String name = str(msg, "name").trim().replace("|", " ");
+        if (name.isEmpty()) name = "Waypoint";
+        if (name.length() > 36) name = name.substring(0, 36);
+        int x = msg.has("x") ? msg.get("x").getAsInt() : 0;
+        int y = msg.has("y") ? msg.get("y").getAsInt() : 64;
+        int z = msg.has("z") ? msg.get("z").getAsInt() : 0;
+        String dim = str(msg, "dimension").trim();
+        if (dim.isEmpty()) dim = "minecraft:overworld";
+        if (dim.length() > 48) dim = dim.substring(0, 48);
+        int colorRgb = (msg.has("colorRgb") ? msg.get("colorRgb").getAsInt() : 0x3A98FF) & 0xFFFFFF;
+
+        ClientSession target = findOnlineTargetSession(targetUuid, targetUsername);
+        if (target != null) targetUuid = target.uuid;
+        if (targetUuid == null && !targetUsername.isEmpty()) {
+            synchronized (persistence) {
+                RelayPersistence.AccountRecord acc = findAccountByUsernameIgnoreCase(targetUsername);
+                targetUuid = acc != null ? parseUuidOrNull(acc.uuid) : null;
+            }
+        }
+        if (targetUuid == null || targetUuid.equals(sender.uuid)) {
+            sendSimpleAck(sender, "waypoint_ack", false, "Friend not found.");
+            return;
+        }
+
+        String convId;
+        RelayPersistence.StoredConversation conv;
+        RelayPersistence.StoredMessage stored;
+        String cardText = String.format(Locale.ROOT, "[WAYPOINT]|%s|%d|%d|%d|%s|%06X", name, x, y, z, dim, colorRgb);
+        synchronized (persistence) {
+            RelayPersistence.RelayStateData data = persistence.data();
+            String sKey = sender.uuid.toString();
+            String tKey = targetUuid.toString();
+            if (setFor(data.blocked, tKey).contains(sKey) || setFor(data.blocked, sKey).contains(tKey)) {
+                sendSimpleAck(sender, "waypoint_ack", false, "Cannot share waypoint with blocked user.");
+                return;
+            }
+            convId = dmConversationId(sender.uuid, targetUuid);
+            conv = data.conversations.computeIfAbsent(convId, id -> {
+                RelayPersistence.StoredConversation c = new RelayPersistence.StoredConversation();
+                c.conversationId = id;
+                c.group = false;
+                c.title = "";
+                c.memberUuids.add(sKey);
+                c.memberUuids.add(tKey);
+                return c;
+            });
+            stored = new RelayPersistence.StoredMessage();
+            stored.messageId = UUID.randomUUID().toString();
+            stored.conversationId = convId;
+            stored.senderUuid = sKey;
+            stored.senderName = sender.username;
+            stored.timestampMs = System.currentTimeMillis();
+            stored.text = cardText;
+            stored.photoName = "";
+            stored.photoB64 = "";
+            conv.messages.add(stored);
+            if (conv.messages.size() > 80) conv.messages.subList(0, conv.messages.size() - 80).clear();
+            conv.updatedAtMs = stored.timestampMs;
+            persistence.save();
+        }
+
+        JsonObject msgJson = serializeMessage(stored);
+        for (String memberStr : conv.memberUuids) {
+            UUID mId = parseUuidOrNull(memberStr);
+            if (mId == null) continue;
+            ClientSession mSess = sessionsByUuid.get(mId);
+            if (mSess != null) {
+                JsonObject pkt = new JsonObject();
+                pkt.addProperty("type", "chat_message");
+                pkt.addProperty("conversationId", convId);
+                pkt.add("message", msgJson);
+                safeSend(mSess.channel, pkt);
+                sendConversationsSync(mSess);
+            }
+        }
+
+        if (target != null) {
+            JsonObject wp = new JsonObject();
+            wp.addProperty("type", "waypoint_share");
+            wp.addProperty("fromUuid", sender.uuid.toString());
+            wp.addProperty("fromUsername", sender.username);
+            wp.addProperty("name", name);
+            wp.addProperty("x", x);
+            wp.addProperty("y", y);
+            wp.addProperty("z", z);
+            wp.addProperty("dimension", dim);
+            wp.addProperty("colorRgb", colorRgb);
+            safeSend(target.channel, wp);
+        }
+
+        String displayTarget = target != null ? target.username : (targetUsername.isEmpty() ? "friend" : targetUsername);
+        System.out.println("[VoxPhone Relay] WAYPOINT_SHARE: " + sender.username + " -> " + displayTarget + " (" + name + ")");
+        sendSimpleAck(sender, "waypoint_ack", true, "Shared '" + name + "' with " + displayTarget + "!");
+    }
+
+    private void handleTodoAction(ClientSession sender, JsonObject msg) {
+        String action = str(msg, "action").toUpperCase(Locale.ROOT);
+        String selfKey = sender.uuid.toString();
+        Set<String> affectedMembers = new LinkedHashSet<>();
+        affectedMembers.add(selfKey);
+
+        synchronized (persistence) {
+            RelayPersistence.RelayStateData data = persistence.data();
+            if (data.todoBoards == null) data.todoBoards = new LinkedHashMap<>();
+
+            switch (action) {
+                case "CREATE_BOARD" -> {
+                    String title = str(msg, "title").trim();
+                    if (title.isEmpty()) title = "Shared Tasks";
+                    if (title.length() > 36) title = title.substring(0, 36);
+                    RelayPersistence.StoredTodoBoard board = new RelayPersistence.StoredTodoBoard();
+                    board.boardId = "todo_" + UUID.randomUUID().toString().substring(0, 10);
+                    board.title = title;
+                    board.updatedAtMs = System.currentTimeMillis();
+                    Set<String> members = new LinkedHashSet<>();
+                    members.add(selfKey);
+                    if (msg.has("memberUuids") && msg.get("memberUuids").isJsonArray()) {
+                        for (JsonElement el : msg.getAsJsonArray("memberUuids")) {
+                            UUID u = parseUuidOrNull(el.getAsString());
+                            if (u != null && !u.equals(sender.uuid)) {
+                                String uk = u.toString();
+                                if (!setFor(data.blocked, uk).contains(selfKey) && !setFor(data.blocked, selfKey).contains(uk)) {
+                                    members.add(uk);
+                                }
+                            }
+                        }
+                    }
+                    board.memberUuids.addAll(members);
+                    data.todoBoards.put(board.boardId, board);
+                    affectedMembers.addAll(members);
+                    persistence.save();
+                    sendSimpleAck(sender, "todo_ack", true, "Created '" + title + "'");
+                }
+                case "ADD_ITEM" -> {
+                    String boardId = str(msg, "boardId").trim();
+                    String text = str(msg, "text").trim();
+                    if (text.length() > 100) text = text.substring(0, 100);
+                    RelayPersistence.StoredTodoBoard board = data.todoBoards.get(boardId);
+                    if (board == null || !board.memberUuids.contains(selfKey) || text.isEmpty()) {
+                        sendSimpleAck(sender, "todo_ack", false, "Cannot add item.");
+                        return;
+                    }
+                    if (board.items.size() >= 80) {
+                        sendSimpleAck(sender, "todo_ack", false, "Board limit (80 items) reached.");
+                        return;
+                    }
+                    RelayPersistence.StoredTodoItem item = new RelayPersistence.StoredTodoItem();
+                    item.itemId = UUID.randomUUID().toString().substring(0, 10);
+                    item.text = text;
+                    item.done = false;
+                    item.authorName = sender.username;
+                    item.updatedAtMs = System.currentTimeMillis();
+                    board.items.add(item);
+                    board.updatedAtMs = item.updatedAtMs;
+                    affectedMembers.addAll(board.memberUuids);
+                    persistence.save();
+                }
+                case "TOGGLE_ITEM" -> {
+                    String boardId = str(msg, "boardId").trim();
+                    String itemId = str(msg, "itemId").trim();
+                    RelayPersistence.StoredTodoBoard board = data.todoBoards.get(boardId);
+                    if (board == null || !board.memberUuids.contains(selfKey)) return;
+                    for (RelayPersistence.StoredTodoItem it : board.items) {
+                        if (itemId.equals(it.itemId)) {
+                            it.done = !it.done;
+                            it.updatedAtMs = System.currentTimeMillis();
+                            board.updatedAtMs = it.updatedAtMs;
+                            affectedMembers.addAll(board.memberUuids);
+                            persistence.save();
+                            break;
+                        }
+                    }
+                }
+                case "DELETE_ITEM" -> {
+                    String boardId = str(msg, "boardId").trim();
+                    String itemId = str(msg, "itemId").trim();
+                    RelayPersistence.StoredTodoBoard board = data.todoBoards.get(boardId);
+                    if (board == null || !board.memberUuids.contains(selfKey)) return;
+                    if (board.items.removeIf(it -> itemId.equals(it.itemId))) {
+                        board.updatedAtMs = System.currentTimeMillis();
+                        affectedMembers.addAll(board.memberUuids);
+                        persistence.save();
+                    }
+                }
+                case "LEAVE_BOARD" -> {
+                    String boardId = str(msg, "boardId").trim();
+                    RelayPersistence.StoredTodoBoard board = data.todoBoards.get(boardId);
+                    if (board == null || !board.memberUuids.contains(selfKey)) return;
+                    affectedMembers.addAll(board.memberUuids);
+                    board.memberUuids.remove(selfKey);
+                    if (board.memberUuids.isEmpty()) data.todoBoards.remove(boardId);
+                    else board.updatedAtMs = System.currentTimeMillis();
+                    persistence.save();
+                }
+                default -> { return; }
+            }
+        }
+
+        for (String memberKey : affectedMembers) {
+            UUID u = parseUuidOrNull(memberKey);
+            ClientSession mSess = u != null ? sessionsByUuid.get(u) : null;
+            if (mSess != null) sendTodoSync(mSess);
+        }
+    }
+
+    private void sendTodoSync(ClientSession session) {
+        JsonObject pkt = new JsonObject();
+        pkt.addProperty("type", "todo_sync");
+        JsonArray boardsArr = new JsonArray();
+        String selfKey = session.uuid.toString();
+
+        synchronized (persistence) {
+            RelayPersistence.RelayStateData data = persistence.data();
+            if (data.todoBoards != null) {
+                List<RelayPersistence.StoredTodoBoard> mine = new ArrayList<>();
+                for (RelayPersistence.StoredTodoBoard b : data.todoBoards.values()) {
+                    if (b.memberUuids != null && b.memberUuids.contains(selfKey)) mine.add(b);
+                }
+                mine.sort((a, b) -> Long.compare(b.updatedAtMs, a.updatedAtMs));
+                for (RelayPersistence.StoredTodoBoard b : mine) {
+                    JsonObject bo = new JsonObject();
+                    bo.addProperty("boardId", b.boardId);
+                    bo.addProperty("title", b.title);
+                    bo.addProperty("updatedAtMs", b.updatedAtMs);
+                    JsonArray mems = new JsonArray();
+                    for (String mk : b.memberUuids) {
+                        JsonObject mo = new JsonObject();
+                        mo.addProperty("uuid", mk);
+                        mo.addProperty("username", usernameFor(mk));
+                        mems.add(mo);
+                    }
+                    bo.add("members", mems);
+                    JsonArray items = new JsonArray();
+                    for (RelayPersistence.StoredTodoItem it : b.items) {
+                        JsonObject io = new JsonObject();
+                        io.addProperty("itemId", it.itemId);
+                        io.addProperty("text", it.text);
+                        io.addProperty("done", it.done);
+                        io.addProperty("authorName", it.authorName == null ? "" : it.authorName);
+                        io.addProperty("updatedAtMs", it.updatedAtMs);
+                        items.add(io);
+                    }
+                    bo.add("items", items);
+                    boardsArr.add(bo);
+                }
+            }
+        }
+        pkt.add("boards", boardsArr);
+        safeSend(session.channel, pkt);
+    }
+
+    private void handleYtSyncInvite(ClientSession sender, JsonObject msg) {
+        String action = str(msg, "action").toUpperCase(Locale.ROOT);
+        if (action.isEmpty()) action = "INVITE";
+        String sessionId = sanitizeMatchId(str(msg, "sessionId"));
+        if (sessionId.isEmpty()) sessionId = UUID.randomUUID().toString().substring(0, 12);
+        UUID targetUuid = parseUuidOrNull(str(msg, "targetUuid"));
+        String targetUsername = str(msg, "targetUsername").trim();
+
+        ClientSession target = findOnlineTargetSession(targetUuid, targetUsername);
+        if (target == null || target.uuid.equals(sender.uuid)) {
+            String who = targetUsername.isEmpty() ? "friend" : targetUsername;
+            sendYtSyncAck(sender, false, action, sessionId, "Friend '" + who + "' is offline.");
+            return;
+        }
+        synchronized (persistence) {
+            RelayPersistence.RelayStateData data = persistence.data();
+            String sKey = sender.uuid.toString();
+            String tKey = target.uuid.toString();
+            if (setFor(data.blocked, tKey).contains(sKey) || setFor(data.blocked, sKey).contains(tKey)) {
+                sendYtSyncAck(sender, false, action, sessionId, "Cannot invite blocked user.");
+                return;
+            }
+        }
+
+        JsonObject fwd = new JsonObject();
+        fwd.addProperty("type", "yt_sync_invite");
+        fwd.addProperty("action", action);
+        fwd.addProperty("sessionId", sessionId);
+        fwd.addProperty("fromUuid", sender.uuid.toString());
+        fwd.addProperty("fromUsername", sender.username);
+        safeSend(target.channel, fwd);
+
+        System.out.println("[VoxPhone Relay] YT_SYNC_" + action + ": " + sender.username + " -> " + target.username + " (" + sessionId + ")");
+        String ackMsg = "INVITE".equals(action) ? ("Watch Together invite sent to " + target.username + "!") : "OK";
+        sendYtSyncAck(sender, true, action, sessionId, ackMsg);
+    }
+
+    private void handleYtSyncState(ClientSession sender, JsonObject msg) {
+        String sessionId = sanitizeMatchId(str(msg, "sessionId"));
+        UUID targetUuid = parseUuidOrNull(str(msg, "targetUuid"));
+        String targetUsername = str(msg, "targetUsername").trim();
+        ClientSession target = findOnlineTargetSession(targetUuid, targetUsername);
+        if (sessionId.isEmpty() || target == null || target.uuid.equals(sender.uuid)) return;
+        String videoId = str(msg, "videoId").trim().replaceAll("[^A-Za-z0-9_-]", "");
+        if (videoId.isEmpty() || videoId.length() > 20) return;
+        double timestampSec = msg.has("timestampSec") ? Math.max(0.0, msg.get("timestampSec").getAsDouble()) : 0.0;
+        boolean playing = msg.has("playing") && msg.get("playing").getAsBoolean();
+
+        JsonObject fwd = new JsonObject();
+        fwd.addProperty("type", "yt_sync_state");
+        fwd.addProperty("sessionId", sessionId);
+        fwd.addProperty("fromUuid", sender.uuid.toString());
+        fwd.addProperty("fromUsername", sender.username);
+        fwd.addProperty("videoId", videoId);
+        fwd.addProperty("timestampSec", Math.round(timestampSec * 100.0) / 100.0);
+        fwd.addProperty("playing", playing);
+        safeSend(target.channel, fwd);
+    }
+
+    private void sendSimpleAck(ClientSession session, String type, boolean ok, String message) {
+        JsonObject ack = new JsonObject();
+        ack.addProperty("type", type);
+        ack.addProperty("ok", ok);
+        ack.addProperty("message", message == null ? "" : message);
+        safeSend(session.channel, ack);
+    }
+
+    private void sendYtSyncAck(ClientSession session, boolean ok, String action, String sessionId, String message) {
+        JsonObject ack = new JsonObject();
+        ack.addProperty("type", "yt_sync_ack");
+        ack.addProperty("ok", ok);
+        ack.addProperty("action", action == null ? "" : action);
+        ack.addProperty("sessionId", sessionId == null ? "" : sessionId);
+        ack.addProperty("message", message == null ? "" : message);
+        safeSend(session.channel, ack);
+    }
+
     private void sendFullSync(ClientSession session) {
         sendFriendsSync(session);
         sendConversationsSync(session);
         sendCallState(session, callsByPlayer.get(session.uuid));
+        sendTodoSync(session);
     }
 
     private void sendFriendsSync(ClientSession session) {
