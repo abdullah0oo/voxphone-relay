@@ -18,7 +18,13 @@ import io.netty.handler.codec.http.websocketx.*;
 import io.netty.util.concurrent.GlobalEventExecutor;
 
 import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 
@@ -38,6 +44,15 @@ public final class VoxPhoneRelayServer {
     private static final int MAX_VOICE_NOTE_DURATION_MS = 15_000;
     private static final long VOICE_NOTE_TTL_MS = 48L * 3600L * 1000L;
     private static final int MAX_WS_PAYLOAD_BYTES = 2 * 1024 * 1024;
+    private static final Set<String> ALLOWED_GIF_HOSTS = Set.of(
+        "media.giphy.com", "i.giphy.com",
+        "media0.giphy.com", "media1.giphy.com", "media2.giphy.com", "media3.giphy.com", "media4.giphy.com",
+        "media.tenor.com", "c.tenor.com"
+    );
+    private static final HttpClient GIF_HTTP = HttpClient.newBuilder()
+        .connectTimeout(Duration.ofSeconds(6))
+        .followRedirects(HttpClient.Redirect.NORMAL)
+        .build();
 
     private static final class ClientSession {
         final Channel channel;
@@ -362,6 +377,34 @@ public final class VoxPhoneRelayServer {
                 }
                 handleFetchVoiceNote(session, msg);
             }
+            case "gif_search" -> {
+                if (!allowRate("gifs:" + session.uuid, 20, 60_000L)) {
+                    sendGifSearchError(session, str(msg, "query"), "Slow down — too many GIF searches.");
+                    return;
+                }
+                handleGifSearch(session, msg);
+            }
+            case "send_gif" -> {
+                if (!allowRate("sgif:" + session.uuid, 25, 60_000L)) {
+                    sendToast(session.channel, "ERROR", "Rate Limit", "Slow down — sending GIFs too fast.", session.uuid);
+                    return;
+                }
+                handleSendGif(session, msg);
+            }
+            case "voxelgram_create" -> {
+                if (!allowRate("vgcr:" + session.uuid, 12, 60_000L)) {
+                    sendSimpleAck(session, "voxelgram_ack", false, "Slow down — posting too fast.");
+                    return;
+                }
+                handleVoxelGramCreate(session, msg);
+            }
+            case "voxelgram_like" -> {
+                if (!allowRate("vglk:" + session.uuid, 60, 60_000L)) {
+                    return;
+                }
+                handleVoxelGramLike(session, msg);
+            }
+            case "voxelgram_delete" -> handleVoxelGramDelete(session, msg);
             case "create_group" -> {
                 if (!allowRate("grp:" + session.uuid, 8, 60_000L)) {
                     sendToast(session.channel, "ERROR", "Rate Limit", "Please wait before creating another group.", session.uuid);
@@ -1727,11 +1770,419 @@ public final class VoxPhoneRelayServer {
         safeSend(session.channel, ack);
     }
 
+    public static boolean isValidGifUrl(String raw) {
+        if (raw == null) return false;
+        String url = raw.trim();
+        if (url.isEmpty() || url.length() > 512) return false;
+        for (int i = 0; i < url.length(); i++) {
+            char c = url.charAt(i);
+            if (c <= 0x20 || c >= 0x7F || c == '|' || c == '"' || c == '<' || c == '>') return false;
+        }
+        if (url.startsWith("builtin://gif/")) {
+            String slug = url.substring("builtin://gif/".length());
+            return !slug.isEmpty() && slug.length() <= 24 && slug.matches("[a-z0-9_-]+");
+        }
+        try {
+            URI uri = URI.create(url);
+            if (!"https".equalsIgnoreCase(uri.getScheme())) return false;
+            if (uri.getRawUserInfo() != null) return false;
+            if (uri.getPort() != -1 && uri.getPort() != 443) return false;
+            String host = uri.getHost();
+            if (host == null) return false;
+            return ALLOWED_GIF_HOSTS.contains(host.toLowerCase(Locale.ROOT));
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    private void handleSendGif(ClientSession session, JsonObject msg) {
+        String convId = str(msg, "conversationId").trim();
+        UUID targetUuid = parseUuidOrNull(str(msg, "targetUuid"));
+        String gifUrl = str(msg, "gifUrl").trim();
+        String previewUrl = str(msg, "previewUrl").trim();
+        int width = msg.has("width") ? Math.clamp(msg.get("width").getAsInt(), 32, 480) : 200;
+        int height = msg.has("height") ? Math.clamp(msg.get("height").getAsInt(), 32, 480) : 150;
+
+        if (!isValidGifUrl(gifUrl)) {
+            sendToast(session.channel, "ERROR", "Invalid GIF URL", "Only HTTPS GIPHY/Tenor GIF URLs are allowed.", session.uuid);
+            return;
+        }
+        if (!previewUrl.isEmpty() && !isValidGifUrl(previewUrl)) {
+            previewUrl = gifUrl;
+        }
+        if (previewUrl.isEmpty()) {
+            previewUrl = gifUrl;
+        }
+
+        String cardText = "[GIF]|" + gifUrl + "|" + width + "|" + height + "|" + previewUrl;
+        RelayPersistence.StoredConversation conv;
+        RelayPersistence.StoredMessage stored;
+        long now = System.currentTimeMillis();
+        synchronized (persistence) {
+            RelayPersistence.RelayStateData data = persistence.data();
+            if (convId.isEmpty()) {
+                if (targetUuid == null || targetUuid.equals(session.uuid)) {
+                    return;
+                }
+                String aKey = session.uuid.toString();
+                String tKey = targetUuid.toString();
+                if (setFor(data.blocked, tKey).contains(aKey) || setFor(data.blocked, aKey).contains(tKey)) {
+                    sendToast(session.channel, "ERROR", "Message Blocked", "Cannot message this user.", targetUuid);
+                    return;
+                }
+                convId = dmConversationId(session.uuid, targetUuid);
+                conv = data.conversations.computeIfAbsent(convId, id -> {
+                    RelayPersistence.StoredConversation c = new RelayPersistence.StoredConversation();
+                    c.conversationId = id;
+                    c.group = false;
+                    c.title = "";
+                    c.memberUuids.add(aKey);
+                    c.memberUuids.add(tKey);
+                    return c;
+                });
+            } else {
+                conv = data.conversations.get(convId);
+                if (conv == null || !conv.memberUuids.contains(session.uuid.toString())) {
+                    return;
+                }
+            }
+
+            stored = new RelayPersistence.StoredMessage();
+            stored.messageId = UUID.randomUUID().toString();
+            stored.conversationId = conv.conversationId;
+            stored.senderUuid = session.uuid.toString();
+            stored.senderName = session.username;
+            stored.timestampMs = now;
+            stored.text = cardText;
+            stored.photoName = "";
+            stored.photoB64 = "";
+
+            conv.messages.add(stored);
+            while (conv.messages.size() > 80) {
+                conv.messages.remove(0);
+            }
+            conv.updatedAtMs = now;
+            persistence.save();
+        }
+
+        for (String memberStr : conv.memberUuids) {
+            UUID memberId = parseUuidOrNull(memberStr);
+            if (memberId == null) continue;
+            ClientSession memberSess = sessionsByUuid.get(memberId);
+            if (memberSess != null) {
+                JsonObject pkt = new JsonObject();
+                pkt.addProperty("type", "chat_message");
+                pkt.addProperty("conversationId", conv.conversationId);
+                pkt.addProperty("title", resolveConversationTitleFor(conv, memberId));
+                pkt.addProperty("group", conv.group);
+                pkt.add("message", serializeMessage(stored));
+                safeSend(memberSess.channel, pkt);
+
+                if (!memberId.equals(session.uuid)) {
+                    sendToast(memberSess.channel, "MESSAGE", session.username, "[GIF]", session.uuid);
+                }
+            }
+        }
+    }
+
+    private void handleGifSearch(ClientSession session, JsonObject msg) {
+        String rawQuery = str(msg, "query").trim();
+        if (rawQuery.length() > 80) rawQuery = rawQuery.substring(0, 80);
+        String query = rawQuery;
+        int limit = msg.has("limit") ? Math.clamp(msg.get("limit").getAsInt(), 4, 16) : 14;
+
+        String giphyKey = envTrim("GIPHY_API_KEY");
+        String tenorKey = envTrim("TENOR_API_KEY");
+
+        if (giphyKey.isEmpty() && tenorKey.isEmpty()) {
+            JsonObject resp = new JsonObject();
+            resp.addProperty("type", "gif_search_result");
+            resp.addProperty("configured", false);
+            resp.addProperty("provider", "none");
+            resp.addProperty("query", query);
+            resp.add("results", new JsonArray());
+            resp.addProperty("message", "No GIPHY/Tenor API key set on Relay yet.");
+            safeSend(session.channel, resp);
+            return;
+        }
+
+        CompletableFuture.runAsync(() -> {
+            try {
+                JsonArray results;
+                String provider;
+                if (!giphyKey.isEmpty()) {
+                    provider = "giphy";
+                    results = fetchGiphySmall(giphyKey, query, limit);
+                } else {
+                    provider = "tenor";
+                    results = fetchTenorSmall(tenorKey, query, limit);
+                }
+                JsonObject resp = new JsonObject();
+                resp.addProperty("type", "gif_search_result");
+                resp.addProperty("configured", true);
+                resp.addProperty("provider", provider);
+                resp.addProperty("query", query);
+                resp.add("results", results);
+                resp.addProperty("message", results.isEmpty() ? "No GIFs found." : "OK");
+                safeSend(session.channel, resp);
+            } catch (Exception ex) {
+                System.err.println("[VoxPhone Relay] GIF search failed: " + ex.getMessage());
+                sendGifSearchError(session, query, "GIF search temporarily unavailable.");
+            }
+        });
+    }
+
+    private static JsonArray fetchGiphySmall(String apiKey, String query, int limit) throws Exception {
+        String encodedKey = URLEncoder.encode(apiKey, StandardCharsets.UTF_8);
+        String endpoint = query.isEmpty()
+            ? ("https://api.giphy.com/v1/gifs/trending?api_key=" + encodedKey + "&limit=" + limit + "&rating=pg-13")
+            : ("https://api.giphy.com/v1/gifs/search?api_key=" + encodedKey + "&q=" + URLEncoder.encode(query, StandardCharsets.UTF_8) + "&limit=" + limit + "&rating=pg-13");
+
+        HttpRequest req = HttpRequest.newBuilder(URI.create(endpoint))
+            .timeout(Duration.ofSeconds(8))
+            .header("Accept", "application/json")
+            .GET()
+            .build();
+        HttpResponse<String> resp = GIF_HTTP.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            throw new IllegalStateException("GIPHY HTTP " + resp.statusCode());
+        }
+        JsonObject root = JsonParser.parseString(resp.body()).getAsJsonObject();
+        JsonArray out = new JsonArray();
+        if (!root.has("data") || !root.get("data").isJsonArray()) return out;
+
+        for (JsonElement el : root.getAsJsonArray("data")) {
+            if (!el.isJsonObject()) continue;
+            JsonObject item = el.getAsJsonObject();
+            if (!item.has("images") || !item.get("images").isJsonObject()) continue;
+            JsonObject imgs = item.getAsJsonObject("images");
+            JsonObject small = imgs.has("fixed_width_small") && imgs.get("fixed_width_small").isJsonObject()
+                ? imgs.getAsJsonObject("fixed_width_small")
+                : (imgs.has("fixed_width") && imgs.get("fixed_width").isJsonObject() ? imgs.getAsJsonObject("fixed_width") : null);
+            if (small == null) continue;
+            String gifUrl = str(small, "url").trim();
+            if (!isValidGifUrl(gifUrl)) continue;
+            String previewUrl = gifUrl;
+            if (imgs.has("fixed_width_small_still") && imgs.get("fixed_width_small_still").isJsonObject()) {
+                String still = str(imgs.getAsJsonObject("fixed_width_small_still"), "url").trim();
+                if (isValidGifUrl(still)) previewUrl = still;
+            }
+            int w = parsePositiveInt(str(small, "width"), 180);
+            int h = parsePositiveInt(str(small, "height"), 135);
+            JsonObject row = new JsonObject();
+            row.addProperty("id", str(item, "id"));
+            row.addProperty("title", trimMax(str(item, "title"), 40));
+            row.addProperty("gifUrl", gifUrl);
+            row.addProperty("previewUrl", previewUrl);
+            row.addProperty("width", Math.clamp(w, 32, 480));
+            row.addProperty("height", Math.clamp(h, 32, 480));
+            out.add(row);
+        }
+        return out;
+    }
+
+    private static JsonArray fetchTenorSmall(String apiKey, String query, int limit) throws Exception {
+        String encodedKey = URLEncoder.encode(apiKey, StandardCharsets.UTF_8);
+        String endpoint = query.isEmpty()
+            ? ("https://tenor.googleapis.com/v2/featured?key=" + encodedKey + "&limit=" + limit + "&media_filter=tinygif,nanogif&contentfilter=medium")
+            : ("https://tenor.googleapis.com/v2/search?key=" + encodedKey + "&q=" + URLEncoder.encode(query, StandardCharsets.UTF_8) + "&limit=" + limit + "&media_filter=tinygif,nanogif&contentfilter=medium");
+
+        HttpRequest req = HttpRequest.newBuilder(URI.create(endpoint))
+            .timeout(Duration.ofSeconds(8))
+            .header("Accept", "application/json")
+            .GET()
+            .build();
+        HttpResponse<String> resp = GIF_HTTP.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            throw new IllegalStateException("Tenor HTTP " + resp.statusCode());
+        }
+        JsonObject root = JsonParser.parseString(resp.body()).getAsJsonObject();
+        JsonArray out = new JsonArray();
+        if (!root.has("results") || !root.get("results").isJsonArray()) return out;
+
+        for (JsonElement el : root.getAsJsonArray("results")) {
+            if (!el.isJsonObject()) continue;
+            JsonObject item = el.getAsJsonObject();
+            if (!item.has("media_formats") || !item.get("media_formats").isJsonObject()) continue;
+            JsonObject mf = item.getAsJsonObject("media_formats");
+            JsonObject tiny = mf.has("tinygif") && mf.get("tinygif").isJsonObject()
+                ? mf.getAsJsonObject("tinygif")
+                : (mf.has("nanogif") && mf.get("nanogif").isJsonObject() ? mf.getAsJsonObject("nanogif") : null);
+            if (tiny == null) continue;
+            String gifUrl = str(tiny, "url").trim();
+            if (!isValidGifUrl(gifUrl)) continue;
+            int w = 200;
+            int h = 150;
+            if (tiny.has("dims") && tiny.get("dims").isJsonArray() && tiny.getAsJsonArray("dims").size() >= 2) {
+                w = tiny.getAsJsonArray("dims").get(0).getAsInt();
+                h = tiny.getAsJsonArray("dims").get(1).getAsInt();
+            }
+            JsonObject row = new JsonObject();
+            row.addProperty("id", str(item, "id"));
+            row.addProperty("title", trimMax(str(item, "content_description"), 40));
+            row.addProperty("gifUrl", gifUrl);
+            row.addProperty("previewUrl", gifUrl);
+            row.addProperty("width", Math.clamp(w, 32, 480));
+            row.addProperty("height", Math.clamp(h, 32, 480));
+            out.add(row);
+        }
+        return out;
+    }
+
+    private void sendGifSearchError(ClientSession session, String query, String message) {
+        JsonObject resp = new JsonObject();
+        resp.addProperty("type", "gif_search_result");
+        resp.addProperty("configured", !envTrim("GIPHY_API_KEY").isEmpty() || !envTrim("TENOR_API_KEY").isEmpty());
+        resp.addProperty("provider", !envTrim("GIPHY_API_KEY").isEmpty() ? "giphy" : (!envTrim("TENOR_API_KEY").isEmpty() ? "tenor" : "none"));
+        resp.addProperty("query", query == null ? "" : query);
+        resp.add("results", new JsonArray());
+        resp.addProperty("message", message == null ? "" : message);
+        safeSend(session.channel, resp);
+    }
+
+    private void handleVoxelGramCreate(ClientSession session, JsonObject msg) {
+        String caption = trimMax(str(msg, "caption").trim(), 160);
+        String gifUrl = str(msg, "gifUrl").trim();
+        String previewUrl = str(msg, "previewUrl").trim();
+        int width = msg.has("width") ? Math.clamp(msg.get("width").getAsInt(), 32, 480) : 200;
+        int height = msg.has("height") ? Math.clamp(msg.get("height").getAsInt(), 32, 480) : 150;
+
+        if (!gifUrl.isEmpty() && !isValidGifUrl(gifUrl)) {
+            sendSimpleAck(session, "voxelgram_ack", false, "Only HTTPS GIPHY/Tenor GIF URLs are allowed.");
+            return;
+        }
+        if (caption.isEmpty() && gifUrl.isEmpty()) {
+            sendSimpleAck(session, "voxelgram_ack", false, "Add a caption or pick a GIF first.");
+            return;
+        }
+        if (!previewUrl.isEmpty() && !isValidGifUrl(previewUrl)) {
+            previewUrl = gifUrl;
+        }
+        if (previewUrl.isEmpty()) {
+            previewUrl = gifUrl;
+        }
+
+        RelayPersistence.StoredVoxelPost post = new RelayPersistence.StoredVoxelPost();
+        post.postId = "vg_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        post.authorUuid = session.uuid.toString();
+        post.authorName = session.username;
+        post.caption = caption;
+        post.gifUrl = gifUrl;
+        post.gifWidth = width;
+        post.gifHeight = height;
+        post.gifPreviewUrl = previewUrl;
+        post.createdAtMs = System.currentTimeMillis();
+
+        synchronized (persistence) {
+            List<RelayPersistence.StoredVoxelPost> list = persistence.data().voxelPosts;
+            list.add(0, post);
+            while (list.size() > 60) {
+                list.remove(list.size() - 1);
+            }
+            persistence.save();
+        }
+        sendSimpleAck(session, "voxelgram_ack", true, "Posted to VoxelGram!");
+        broadcastVoxelGramSync();
+    }
+
+    private void handleVoxelGramLike(ClientSession session, JsonObject msg) {
+        String postId = str(msg, "postId").trim();
+        if (postId.isEmpty()) return;
+        String selfKey = session.uuid.toString();
+        boolean changed = false;
+        synchronized (persistence) {
+            for (RelayPersistence.StoredVoxelPost p : persistence.data().voxelPosts) {
+                if (postId.equals(p.postId)) {
+                    if (p.likedByUuids == null) p.likedByUuids = new ArrayList<>();
+                    if (!p.likedByUuids.remove(selfKey)) {
+                        p.likedByUuids.add(selfKey);
+                    }
+                    changed = true;
+                    break;
+                }
+            }
+            if (changed) persistence.save();
+        }
+        if (changed) {
+            broadcastVoxelGramSync();
+        }
+    }
+
+    private void handleVoxelGramDelete(ClientSession session, JsonObject msg) {
+        String postId = str(msg, "postId").trim();
+        if (postId.isEmpty()) return;
+        String selfKey = session.uuid.toString();
+        boolean removed = false;
+        synchronized (persistence) {
+            removed = persistence.data().voxelPosts.removeIf(p -> postId.equals(p.postId) && selfKey.equals(p.authorUuid));
+            if (removed) persistence.save();
+        }
+        if (removed) {
+            sendSimpleAck(session, "voxelgram_ack", true, "Post deleted.");
+            broadcastVoxelGramSync();
+        }
+    }
+
+    private void broadcastVoxelGramSync() {
+        for (ClientSession s : sessionsByUuid.values()) {
+            sendVoxelGramSync(s);
+        }
+    }
+
+    private void sendVoxelGramSync(ClientSession session) {
+        JsonObject pkt = new JsonObject();
+        pkt.addProperty("type", "voxelgram_sync");
+        JsonArray arr = new JsonArray();
+        synchronized (persistence) {
+            for (RelayPersistence.StoredVoxelPost p : persistence.data().voxelPosts) {
+                JsonObject o = new JsonObject();
+                o.addProperty("postId", p.postId == null ? "" : p.postId);
+                o.addProperty("authorUuid", p.authorUuid == null ? "" : p.authorUuid);
+                o.addProperty("authorName", p.authorName == null ? "Player" : p.authorName);
+                o.addProperty("caption", p.caption == null ? "" : p.caption);
+                o.addProperty("gifUrl", p.gifUrl == null ? "" : p.gifUrl);
+                o.addProperty("gifWidth", p.gifWidth > 0 ? p.gifWidth : 200);
+                o.addProperty("gifHeight", p.gifHeight > 0 ? p.gifHeight : 150);
+                o.addProperty("gifPreviewUrl", p.gifPreviewUrl == null ? "" : p.gifPreviewUrl);
+                o.addProperty("createdAtMs", p.createdAtMs);
+                JsonArray likes = new JsonArray();
+                if (p.likedByUuids != null) {
+                    for (String u : p.likedByUuids) likes.add(u);
+                }
+                o.add("likedByUuids", likes);
+                arr.add(o);
+            }
+        }
+        pkt.add("posts", arr);
+        safeSend(session.channel, pkt);
+    }
+
+    private static String envTrim(String name) {
+        String v = System.getenv(name);
+        return v == null ? "" : v.trim();
+    }
+
+    private static int parsePositiveInt(String s, int fallback) {
+        if (s == null || s.isBlank()) return fallback;
+        try {
+            int v = Integer.parseInt(s.trim());
+            return v > 0 ? v : fallback;
+        } catch (NumberFormatException ex) {
+            return fallback;
+        }
+    }
+
+    private static String trimMax(String s, int max) {
+        if (s == null) return "";
+        return s.length() > max ? s.substring(0, max) : s;
+    }
+
     private void sendFullSync(ClientSession session) {
         sendFriendsSync(session);
         sendConversationsSync(session);
         sendCallState(session, callsByPlayer.get(session.uuid));
         sendTodoSync(session);
+        sendVoxelGramSync(session);
     }
 
     private void sendFriendsSync(ClientSession session) {
