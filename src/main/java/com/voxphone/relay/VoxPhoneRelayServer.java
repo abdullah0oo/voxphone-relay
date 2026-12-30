@@ -415,6 +415,12 @@ public final class VoxPhoneRelayServer {
             case "call_action" -> handleCallAction(session, msg);
             case "voice_audio" -> handleVoiceAudio(session, msg);
             case "video_frame" -> handleVideoFrame(session, msg);
+            case "p2p_offer", "p2p_candidate", "p2p_ready" -> {
+                if (!allowRate("p2p:" + session.uuid, 40, 60_000L)) {
+                    return;
+                }
+                handleP2pSignalForward(session, type, msg);
+            }
             case "game_invite" -> {
                 if (!allowRate("ginv:" + session.uuid, 25, 60_000L)) {
                     sendGameAck(session, false, "Slow down — too many game invites.");
@@ -1151,6 +1157,61 @@ public final class VoxPhoneRelayServer {
         relay.addProperty("seq", msg.has("seq") ? msg.get("seq").getAsInt() : 0);
         relay.addProperty("dataB64", dataB64);
         safeSend(peer.channel, relay);
+    }
+
+    private void handleP2pSignalForward(ClientSession session, String type, JsonObject msg) {
+        CallSession call = callsByPlayer.get(session.uuid);
+        if (call == null || "RINGING".equals(call.state)) {
+            return;
+        }
+        String callId = str(msg, "callId");
+        if (!call.callId.equals(callId)) {
+            return;
+        }
+        ClientSession peer = sessionsByUuid.get(call.peerOf(session.uuid));
+        if (peer == null) {
+            return;
+        }
+
+        JsonObject fwd = new JsonObject();
+        fwd.addProperty("type", type);
+        fwd.addProperty("callId", call.callId);
+        fwd.addProperty("fromUuid", session.uuid.toString());
+
+        switch (type) {
+            case "p2p_offer" -> {
+                boolean enabled = msg.has("p2pEnabled") && msg.get("p2pEnabled").getAsBoolean();
+                boolean initiator = msg.has("initiator") && msg.get("initiator").getAsBoolean();
+                String keyB64 = trimMax(str(msg, "keyB64").trim(), 96);
+                fwd.addProperty("p2pEnabled", enabled);
+                fwd.addProperty("initiator", initiator);
+                if (!keyB64.isEmpty()) {
+                    fwd.addProperty("keyB64", keyB64);
+                }
+            }
+            case "p2p_candidate" -> {
+                String ip = trimMax(str(msg, "ip").trim(), 64);
+                int port = msg.has("port") ? msg.get("port").getAsInt() : 0;
+                String localIp = trimMax(str(msg, "localIp").trim(), 64);
+                int localPort = msg.has("localPort") ? msg.get("localPort").getAsInt() : 0;
+                if (port > 0 && port <= 65535 && !ip.isEmpty()) {
+                    fwd.addProperty("ip", ip);
+                    fwd.addProperty("port", port);
+                }
+                if (localPort > 0 && localPort <= 65535 && !localIp.isEmpty()) {
+                    fwd.addProperty("localIp", localIp);
+                    fwd.addProperty("localPort", localPort);
+                }
+            }
+            case "p2p_ready" -> {
+                boolean ready = msg.has("ready") && msg.get("ready").getAsBoolean();
+                fwd.addProperty("ready", ready);
+            }
+            default -> {
+                return;
+            }
+        }
+        safeSend(peer.channel, fwd);
     }
 
     private void cleanupCallsOnDisconnect(UUID playerUuid) {
